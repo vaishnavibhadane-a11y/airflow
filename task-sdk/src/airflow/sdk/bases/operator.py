@@ -1500,6 +1500,14 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
         operator needs to be cleaned up, or it will leave ghost processes behind.
         """
 
+    def on_task_failed(self, context: Context) -> None:
+        """
+        Hook executed when a task fails terminally (no retries left).
+
+        Override in subclasses or mixins to clean up or cancel remote external jobs.
+        """
+        pass
+
     def __repr__(self):
         return f"<Task({self.task_type}): {self.task_id}>"
 
