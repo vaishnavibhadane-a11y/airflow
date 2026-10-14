@@ -95,10 +95,6 @@ class ResumableJobMixin(ABC):
     # The mixin is not a BaseOperator subclass, but _apply_defaults is only ever called on concrete
     # operators that are BaseOperator subclasses. That is a runtime MRO guarantee not visible in the static
     # type signature here and hence we need the type ignore.
-    '''@BaseOperatorMeta._apply_defaults  # type: ignore[type-var]
-    def __init__(self, *, durable: bool = True, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.durable = durable'''
 
     @BaseOperatorMeta._apply_defaults  # type: ignore[type-var]
     def __init__(
