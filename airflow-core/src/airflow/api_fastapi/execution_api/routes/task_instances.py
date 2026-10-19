@@ -39,7 +39,7 @@ from sqlalchemy.exc import DataError, NoResultFound, SQLAlchemyError
 from sqlalchemy.orm import contains_eager, joinedload
 from sqlalchemy.sql import select
 from structlog.contextvars import bind_contextvars
-
+from airflow._shared.observability.metrics import stats
 from airflow._shared.observability.traces import override_ids
 from airflow._shared.state import TaskScope
 from airflow._shared.timezones import timezone
@@ -163,6 +163,8 @@ def ti_run(
             TI.hostname,
             TI.unixname,
             TI.pid,
+            TI.queued_dttm,
+            TI.queue,
             # This selects the raw JSON value, bypassing the deserialization -- we want that to happen on the
             # client
             column("next_kwargs", JSON),
@@ -202,11 +204,17 @@ def ti_run(
 
     # If we are already running, but this is a duplicate request from the same client return the same OK
     # -- it's possible there was a network glitch and they never got the response
-    if previous_state == TaskInstanceState.RUNNING and (ti.hostname, ti.unixname, ti.pid) == (
+    is_duplicate_start = previous_state == TaskInstanceState.RUNNING and (
+        ti.hostname,
+        ti.unixname,
+        ti.pid,
+    ) == (
         ti_run_payload.hostname,
         ti_run_payload.unixname,
         ti_run_payload.pid,
-    ):
+    )
+
+    if is_duplicate_start:
         log.info("Duplicate start request received", hostname=ti_run_payload.hostname)
     elif previous_state not in (TaskInstanceState.QUEUED, TaskInstanceState.RESTARTING):
         log.warning(
@@ -328,6 +336,18 @@ def ti_run(
         generator: JWTGenerator = services.get(JWTGenerator)
         execution_token = generator.generate(extras={"sub": str(task_instance_id), "scope": "execution"})
         response.headers["Refreshed-API-Token"] = execution_token
+
+    # Emit task.queued_duration once per queue wait.
+    # Skipped on duplicate start requests and when queued_dttm is unset (e.g. dag.test()).
+    if not is_duplicate_start and ti.queued_dttm:
+        ti_instance = session.get(TI, task_instance_id)
+        raw_tags = ti_instance.stats_tags if ti_instance else {"dag_id": ti.dag_id, "task_id": ti.task_id}
+        stats_tags = raw_tags() if callable(raw_tags) else raw_tags
+        stats.timing(
+            "task.queued_duration",
+            timezone.utcnow() - ti.queued_dttm,
+            tags={**stats_tags, "queue": ti.queue},
+        )
 
     return context
 
