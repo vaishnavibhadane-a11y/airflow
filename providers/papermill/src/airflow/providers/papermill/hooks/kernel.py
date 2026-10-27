@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import typing
+from dataclasses import dataclass
 from typing import cast
+from urllib.parse import urlsplit, urlunsplit
 
 from jupyter_client import AsyncKernelManager, KernelConnectionInfo
 from papermill.clientwrap import PapermillNotebookClient
@@ -34,6 +36,25 @@ JUPYTER_KERNEL_CONTROL_PORT = 60319
 JUPYTER_KERNEL_HB_PORT = 60320
 REMOTE_KERNEL_ENGINE = "remote_kernel_engine"
 
+REMOTE_GATEWAY_KERNEL_ENGINE = "remote_gateway_kernel_engine"
+
+@dataclass
+class GatewayKernelConnection:
+    """Configuration for a Jupyter server or kernel gateway connection."""
+
+    url: str
+    token: str | None = None
+    auth_scheme: str = "token"
+    auth_header_key: str = "Authorization"
+    verify_ssl: bool = True
+    ca_certs: str | None = None
+    client_cert: str | None = None
+    client_key: str | None = None
+    request_timeout: float | None = None
+    connect_timeout: float | None = None
+    kernel_id: str | None = None
+    headers: dict | None = None
+
 
 class KernelConnection:
     """Class to represent kernel connection object."""
@@ -45,6 +66,21 @@ class KernelConnection:
     control_port: int
     hb_port: int
     session_key: str
+
+
+def _coerce_bool(value, *, name: str) -> bool:
+    """Convert a connection setting to a Boolean without treating 'false' as True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+    if isinstance(value, int) and value in {0, 1}:
+        return bool(value)
+    raise ValueError(f"Invalid Boolean value for {name}: {value!r}")
 
 
 class KernelHook(BaseHook):
@@ -65,9 +101,22 @@ class KernelHook(BaseHook):
     def __init__(self, kernel_conn_id: str = default_conn_name, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.kernel_conn = self.get_connection(kernel_conn_id)
-        register_remote_kernel_engine()
 
-    def get_conn(self) -> KernelConnection:
+        extra = self.kernel_conn.extra_dejson
+        host = self.kernel_conn.host or ""
+        self.use_gateway = host.lower().startswith(("http://", "https://")) or _coerce_bool(
+            extra.get("use_gateway", False), name="use_gateway"
+        )
+
+        if self.use_gateway:
+            register_remote_gateway_kernel_engine()
+        else:
+            register_remote_kernel_engine()
+
+    def get_conn(self) -> KernelConnection | GatewayKernelConnection:
+        if self.use_gateway:
+            return self._get_gateway_conn()
+
         kernel_connection = KernelConnection()
         kernel_connection.ip = cast("str", self.kernel_conn.host)
         kernel_connection.shell_port = self.kernel_conn.extra_dejson.get(
@@ -82,9 +131,58 @@ class KernelHook(BaseHook):
         kernel_connection.control_port = self.kernel_conn.extra_dejson.get(
             "control_port", JUPYTER_KERNEL_CONTROL_PORT
         )
-        kernel_connection.hb_port = self.kernel_conn.extra_dejson.get("hb_port", JUPYTER_KERNEL_HB_PORT)
+        kernel_connection.hb_port = self.kernel_conn.extra_dejson.get(
+            "hb_port", JUPYTER_KERNEL_HB_PORT
+        )
         kernel_connection.session_key = self.kernel_conn.extra_dejson.get("session_key", "")
         return kernel_connection
+
+    def _get_gateway_conn(self) -> GatewayKernelConnection:
+        extra = self.kernel_conn.extra_dejson
+        host = self.kernel_conn.host or ""
+
+        if "://" not in host:
+            host = f"https://{host}"
+
+        parsed = urlsplit(host)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"Invalid gateway URL: {host!r}")
+
+        if parsed.port is None and self.kernel_conn.port:
+            hostname = parsed.hostname
+            if hostname is None:
+                raise ValueError(f"Invalid gateway URL: {host!r}")
+
+            if ":" in hostname:
+                hostname = f"[{hostname}]"
+
+            netloc = hostname
+            if parsed.username is not None:
+                userinfo = parsed.username
+                if parsed.password is not None:
+                    userinfo = f"{userinfo}:{parsed.password}"
+                netloc = f"{userinfo}@{netloc}"
+
+            netloc = f"{netloc}:{self.kernel_conn.port}"
+            parsed = parsed._replace(netloc=netloc)
+
+        url = urlunsplit(parsed).rstrip("/")
+        token = self.kernel_conn.password or extra.get("token")
+
+        return GatewayKernelConnection(
+            url=url,
+            token=token,
+            auth_scheme=extra.get("auth_scheme", "token"),
+            auth_header_key=extra.get("auth_header_key", "Authorization"),
+            verify_ssl=_coerce_bool(extra.get("verify_ssl", True), name="verify_ssl"),
+            ca_certs=extra.get("ca_certs"),
+            client_cert=extra.get("client_cert"),
+            client_key=extra.get("client_key"),
+            request_timeout=extra.get("request_timeout"),
+            connect_timeout=extra.get("connect_timeout"),
+            kernel_id=extra.get("kernel_id"),
+            headers=extra.get("headers"),
+        )
 
 
 def register_remote_kernel_engine():
@@ -92,6 +190,14 @@ def register_remote_kernel_engine():
     from papermill.engines import papermill_engines
 
     papermill_engines.register(REMOTE_KERNEL_ENGINE, RemoteKernelEngine)
+
+def register_remote_gateway_kernel_engine():
+    """Register the gateway-backed Papermill engine."""
+    from papermill.engines import papermill_engines
+
+    from airflow.providers.papermill.hooks.gateway_kernel import GatewayKernelEngine
+
+    papermill_engines.register(REMOTE_GATEWAY_KERNEL_ENGINE, GatewayKernelEngine)
 
 
 class RemoteKernelManager(AsyncKernelManager):

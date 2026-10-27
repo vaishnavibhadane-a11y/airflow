@@ -178,6 +178,73 @@ class TestPapermillOperator:
             kernel_ip="127.0.0.1",
         )
 
+    @patch(
+    "airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine"
+    )
+    @patch("airflow.providers.papermill.hooks.kernel.KernelHook.get_connection")
+    @patch("airflow.providers.papermill.operators.papermill.pm")
+    def test_execute_gateway_kernel(self, mock_papermill, kernel_hook, mock_gateway_register):
+        from airflow.providers.papermill.hooks.kernel import (
+            REMOTE_GATEWAY_KERNEL_ENGINE,
+            GatewayKernelConnection,
+        )
+        from airflow.providers.papermill.operators.papermill import PapermillOperator
+
+        gateway_connection = GatewayKernelConnection(
+            url="https://gateway.example.com",
+            token="gateway-token",
+            verify_ssl=True,
+        )
+
+        # The hook selects gateway mode based on the URL scheme.
+        conn = MagicMock()
+        conn.host = "https://gateway.example.com"
+        conn.extra_dejson = {}
+        conn.password = "gateway-token"
+        kernel_hook.return_value = conn
+
+        op = PapermillOperator(
+            input_nb="/tmp/input.ipynb",
+            output_nb="/tmp/output.ipynb",
+            parameters={},
+            task_id="papermill_gateway_test",
+            kernel_name="python3",
+            kernel_conn_id="jupyter_kernel_default",
+        )
+
+        with patch.object(
+            op.hook,
+            "get_conn",
+            return_value=gateway_connection,
+        ):
+            op.execute(context={})
+
+        mock_papermill.execute_notebook.assert_called_once_with(
+            "/tmp/input.ipynb",
+            "/tmp/output.ipynb",
+            parameters={},
+            kernel_name="python3",
+            language=None,
+            progress_bar=False,
+            report_mode=True,
+            log_output=False,
+            engine_name=REMOTE_GATEWAY_KERNEL_ENGINE,
+            gateway_url="https://gateway.example.com",
+            gateway_token="gateway-token",
+            gateway_auth_scheme="token",
+            gateway_auth_header_key="Authorization",
+            gateway_verify_ssl=True,
+            gateway_ca_certs=None,
+            gateway_client_cert=None,
+            gateway_client_key=None,
+            gateway_request_timeout=None,
+            gateway_connect_timeout=None,
+            gateway_kernel_id=None,
+            gateway_headers=None,
+        )
+
+
+
     @patch("airflow.providers.papermill.operators.papermill.pm")
     def test_execute_with_log_output(self, mock_papermill):
         from airflow.providers.papermill.operators.papermill import PapermillOperator
