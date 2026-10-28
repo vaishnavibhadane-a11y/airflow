@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import typing
+from dataclasses import dataclass
 from typing import cast
+from urllib.parse import urlsplit, urlunsplit
 
 from jupyter_client import AsyncKernelManager, KernelConnectionInfo
 from papermill.clientwrap import PapermillNotebookClient
@@ -35,6 +37,16 @@ JUPYTER_KERNEL_HB_PORT = 60320
 REMOTE_KERNEL_ENGINE = "remote_kernel_engine"
 
 
+@dataclass
+class JupyterServerConnection:
+    """Connection settings for a remote Jupyter Server."""
+
+    url: str
+    token: str | None = None
+    verify_ssl: bool = True
+    ca_certs: str | None = None
+
+
 class KernelConnection:
     """Class to represent kernel connection object."""
 
@@ -45,6 +57,20 @@ class KernelConnection:
     control_port: int
     hb_port: int
     session_key: str
+
+
+def _parse_bool(value: bool | str, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in {"true", "1", "yes", "on"}:
+            return True
+        if value in {"false", "0", "no", "off"}:
+            return False
+
+    raise ValueError(f"Invalid Boolean value for {name}: {value!r}")
 
 
 class KernelHook(BaseHook):
@@ -85,6 +111,35 @@ class KernelHook(BaseHook):
         kernel_connection.hb_port = self.kernel_conn.extra_dejson.get("hb_port", JUPYTER_KERNEL_HB_PORT)
         kernel_connection.session_key = self.kernel_conn.extra_dejson.get("session_key", "")
         return kernel_connection
+
+    def get_jupyter_server_conn(self) -> JupyterServerConnection:
+        connection = self.kernel_conn
+        host = connection.host or ""
+
+        if "://" not in host:
+            host = f"https://{host}"
+
+        parsed = urlsplit(host)
+
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"Invalid Jupyter Server URL: {host!r}")
+
+        if parsed.port is None and connection.port:
+            hostname = parsed.hostname
+            if ":" in hostname:
+                hostname = f"[{hostname}]"
+
+            parsed = parsed._replace(netloc=f"{hostname}:{connection.port}")
+
+        url = urlunsplit(parsed).rstrip("/")
+        extra = connection.extra_dejson
+
+        return JupyterServerConnection(
+            url=url,
+            token=connection.password or extra.get("token"),
+            verify_ssl=_parse_bool(extra.get("verify_ssl", True), "verify_ssl"),
+            ca_certs=extra.get("ca_certs"),
+        )
 
 
 def register_remote_kernel_engine():
