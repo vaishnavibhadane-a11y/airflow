@@ -56,6 +56,13 @@ from airflow.providers.cncf.kubernetes.kubernetes_helper_functions import (
     create_unique_id,
     get_logs_task_metadata,
 )
+from airflow.providers.cncf.kubernetes.executors.kubernetes_executor import (
+    KubernetesExecutor,
+)
+from airflow.providers.cncf.kubernetes.executors.kubernetes_executor_types import (
+    KubernetesResults,
+)
+
 from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.standard.operators.empty import EmptyOperator
 
@@ -2551,3 +2558,36 @@ class TestKubernetesExecutorMultiTeam:
             assert namespace == "team-a-ns"
         finally:
             executor.end()
+
+def test_reproduce_duplicate_delete_pod_bug():
+    """Reproduction test: Verify duplicate events trigger multiple delete_pod calls."""
+    executor = KubernetesExecutor()
+    executor.kube_scheduler = mock.MagicMock()
+    executor.kube_config.delete_worker_pods = True
+    executor.kube_config.delete_worker_pods_on_failure = True
+    executor.supports_task_instance_uuid = False
+
+    ti_key = TaskInstanceKey("test_dag", "test_task", "run_id_1", 1, 0)
+    result = KubernetesResults(
+        key=ti_key,
+        state=TaskInstanceState.SUCCESS,
+        pod_name="test-pod-name",
+        namespace="default",
+        resource_version="123",
+        failure_details=None,
+    )
+
+    # Task is present in running set
+    executor.running = {ti_key}
+
+    # Pass 1: First completion event
+    executor._change_state(result)
+
+    # Pass 2: Duplicate completion event for the same key
+    executor._change_state(result)
+
+    # Assertion: If the bug exists, call_count will be 2 and the test will FAIL
+    assert executor.kube_scheduler.delete_pod.call_count == 1, (
+        f"BUG REPRODUCED: delete_pod was called {executor.kube_scheduler.delete_pod.call_count} times! "
+        "Expected only 1 call."
+    )
