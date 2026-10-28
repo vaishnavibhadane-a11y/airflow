@@ -34,7 +34,8 @@ Configuring the Connection
 --------------------------
 
 host
-    HOSTNAME/IP of the remote Jupyter Kernel
+    HOSTNAME/IP of the remote Jupyter Kernel, or a Jupyter Server URL
+    including the ``http://`` or ``https://`` scheme and optional base path.
 
 Extra (optional)
     Specify the extra parameters (as json dictionary) that can be used in kernel connection.
@@ -46,6 +47,11 @@ Extra (optional)
     * ``stdin_port``: STDIN port [default: 60318].
     * ``control_port``: CONTROL port [default: 60319].
     * ``hb_port``: HEARTBEAT port [default: 60320].
+    * ``token``: Authentication token for the Jupyter Server. The connection
+      password takes precedence when provided.
+    * ``verify_ssl``: Whether to verify the server's TLS certificate
+      [default: ``true``].
+    * ``ca_certs``: Path to a CA certificate bundle for TLS verification.
 
 If you are configuring the connection via a URI, ensure that all components of the URI are URL-encoded.
 
