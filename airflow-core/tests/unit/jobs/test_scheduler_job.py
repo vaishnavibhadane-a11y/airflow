@@ -1095,6 +1095,71 @@ class TestSchedulerJob:
             "scheduler.tasks.killed_externally",
             tags={"dag_id": dag_id, "task_id": ti1.task_id},
         )
+    @mock.patch("airflow.jobs.scheduler_job_runner.TaskCallbackRequest")
+    @mock.patch("airflow._shared.observability.metrics.stats._get_backend")
+    def test_process_executor_events_stale_success_when_scheduled_after_reschedule(
+        self, mock_get_backend, mock_task_callback, dag_maker
+    ):
+        """
+        Sensor poke moved TI to scheduled (reschedule mode) before executor success from prior poke arrived.
+
+        Regression for https://github.com/apache/airflow/issues/71172 - must not treat as state mismatch.
+        """
+        from airflow.models.taskreschedule import TaskReschedule
+        from airflow.sensors.base import BaseSensorOperator
+        from airflow.utils import timezone
+
+        mock_stats = mock.MagicMock(spec=StatsLogger)
+        mock_get_backend.return_value = mock_stats
+        dag_id = "test_process_executor_events_stale_success_scheduled_after_reschedule"
+        task_id_1 = "dummy_sensor"
+
+        session = settings.Session()
+        with dag_maker(dag_id=dag_id, fileloc="/test_path1/"):
+            class DummySensor(BaseSensorOperator):
+                def poke(self, context):
+                    return False
+
+            DummySensor(task_id=task_id_1, mode="reschedule")
+
+        ti1 = dag_maker.create_dagrun().get_task_instance(task_id_1)
+
+        executor = MockExecutor(do_update=False)
+        task_callback = mock.MagicMock()
+        mock_task_callback.return_value = task_callback
+        scheduler_job = Job()
+        session.add(scheduler_job)
+        session.flush()
+        self.job_runner = SchedulerJobRunner(scheduler_job, executors=[executor])
+
+        ti1.state = State.SCHEDULED
+        ti1.next_method = None
+        ti1.queued_by_job_id = scheduler_job.id
+        ti1.try_number = 1
+        session.merge(ti1)
+
+        # Simulate the TaskReschedule row recorded when the prior poke yielded
+        now = timezone.utcnow()
+        session.execute(
+            TaskReschedule.__table__.insert().values(
+                ti_id=ti1.id,
+                start_date=now,
+                end_date=now,
+                duration=0,
+                reschedule_date=now,
+            )
+        )
+        session.commit()
+
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
+        executor.has_task = mock.MagicMock(return_value=False)
+        mock_stats.incr.reset_mock()
+
+        self.job_runner._process_executor_events(executor=executor, session=session)
+        ti1.refresh_from_db(session=session)
+        assert ti1.state == State.SCHEDULED
+        mock_task_callback.assert_not_called()
+        mock_stats.incr.assert_called_once_with("scheduler.executor_events.processed", count=1)
 
     @mock.patch("airflow.jobs.scheduler_job_runner.TaskCallbackRequest")
     @mock.patch("airflow._shared.observability.metrics.stats._get_backend")

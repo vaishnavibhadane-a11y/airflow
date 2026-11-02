@@ -1501,10 +1501,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     and ti.next_method is not None
                 )
                 or (
-                    ti.state == TaskInstanceState.RUNNING
-                    and state == TaskInstanceState.SUCCESS
-                    and ti.next_method is None
-                )
+                # Reschedule-mode sensor: scheduler moved TI to scheduled or queued
+                # for next poke before the executor success from the prior poke was drained.
+                ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
+                and state == TaskInstanceState.SUCCESS
+                and ti.next_method is None
+                and session.query(
+                    session.query(TaskReschedule)
+                    .filter(TaskReschedule.ti_id == ti.id)
+                    .exists()
+                ).scalar()
             )
 
             if ti_queued and not ti_requeued:
