@@ -1095,7 +1095,11 @@ class TestDagRun:
         session.commit()
 
         runs = func(session).all()
-        assert runs == []
+        if state == DagRunState.RUNNING:
+            # In-flight DagRuns must continue to be examined even when the DAG is paused (#71381)
+            assert runs == [dr]
+        else:
+            assert runs == []
 
     @mock.patch("airflow._shared.observability.metrics.stats.timing")
     def test_no_scheduling_delay_for_nonscheduled_runs(self, stats_mock, session, testing_dag_bundle):

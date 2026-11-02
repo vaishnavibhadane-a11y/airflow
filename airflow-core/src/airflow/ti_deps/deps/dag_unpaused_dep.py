@@ -38,5 +38,15 @@ class DagUnpausedDep(BaseTIDep):
 
     @provide_session
     def _get_dep_statuses(self, ti, dep_context, *, session):
+        from airflow.models.dagrun import DagRun
+        from airflow.utils.state import DagRunState
+
+        # Allow downstream tasks of an in-flight (RUNNING) DagRun to be scheduled even if the DAG is paused
+        dr_state = session.scalar(
+            select(DagRun.state).where(DagRun.dag_id == ti.dag_id, DagRun.run_id == ti.run_id)
+        )
+        if dr_state == DagRunState.RUNNING:
+            return
+
         if self._is_dag_paused(ti.dag_id, session):
             yield self._failing_status(reason=f"Task's DAG '{ti.dag_id}' is paused.")
