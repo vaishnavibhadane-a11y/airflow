@@ -65,7 +65,15 @@ from airflow.utils.types import DagRunType
 from tests_common.test_utils import db
 from tests_common.test_utils.dag import sync_dag_to_db
 from tests_common.test_utils.taskinstance import create_task_instance, get_template_context
+from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V_3_1_PLUS
+from airflow.exceptions import AirflowProviderDeprecationWarning
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V_3_1_PLUS, AIRFLOW_V_3_3_PLUS
+from airflow.providers.cncf.kubernetes.operators.pod import (
+    POD_IDENTIFIER_STATE_KEY,
+    KubernetesPodOperator,
+    PodEventType,
+    _optionally_suppress,
+)
 
 if AIRFLOW_V_3_0_PLUS or AIRFLOW_V_3_1_PLUS:
     from airflow.models.xcom import XComModel as XCom
@@ -4148,7 +4156,7 @@ class TestKubernetesPodOperatorDurableExecution:
         mock_find.assert_not_called()
         k.hook.get_pod.assert_called_once_with("prior-pod", "default")
         self.create_mock.assert_not_called()
-        assert result == running_pod
+        assert result == running_pod 
 
     @pytest.mark.parametrize("pod_phase", [PodPhase.SUCCEEDED, PodPhase.FAILED])
     @patch(f"{KPO_MODULE}.KubernetesPodOperator.process_pod_deletion")
