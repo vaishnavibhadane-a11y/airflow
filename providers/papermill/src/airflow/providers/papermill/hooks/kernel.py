@@ -123,7 +123,7 @@ class KernelHook(BaseHook):
 
         extra = self.kernel_conn.extra_dejson
         host = self.kernel_conn.host or ""
-        if self.use_gateway in extra:
+        if "use_gateway" in extra:
             self.use_gateway = _coerce_bool(extra["use_gateway"], name="use_gateway")
         else:
             self.use_gateway = host.lower().startswith(("http://", "https://"))

@@ -121,7 +121,7 @@ def configure_gateway_client(
     if _ENV_KERNEL_LAUNCH_TIMEOUT is None:
         os.environ.pop("KERNEL_LAUNCH_TIMEOUT", None)
     else:
-        os.environ("KERNEL_LAUNCH_TIMEOUT") = _ENV_KERNEL_LAUNCH_TIMEOUT
+        os.environ["KERNEL_LAUNCH_TIMEOUT"] = _ENV_KERNEL_LAUNCH_TIMEOUT
 
     gateway = GatewayClient.instance()
     gateway.url = url

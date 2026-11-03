@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+pytest.importorskip("jupyter_server")
 
 from airflow.providers.papermill.hooks.gateway_kernel import configure_gateway_client
 
