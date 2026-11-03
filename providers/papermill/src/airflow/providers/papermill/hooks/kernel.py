@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import typing
+import json
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urlsplit, urlunsplit
@@ -54,6 +55,7 @@ class GatewayKernelConnection:
     connect_timeout: float | None = None
     kernel_id: str | None = None
     headers: dict | None = None
+    kernels_endpoint: str = "/api/kernels"
 
 
 class KernelConnection:
@@ -82,6 +84,23 @@ def _coerce_bool(value, *, name: str) -> bool:
         return bool(value)
     raise ValueError(f"Invalid Boolean value for {name}: {value!r}")
 
+def _coerce_float(value, *, name: str) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid number for {name}: {value!r}") from None
+
+def _coerce_headers(value) -> dict[str, str] | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError(f"'headers' must be a JSON object, got {type(value).__name__}")
+    return {str(k): str(v) for k, v in value.items()}
+
 
 class KernelHook(BaseHook):
     """
@@ -104,9 +123,10 @@ class KernelHook(BaseHook):
 
         extra = self.kernel_conn.extra_dejson
         host = self.kernel_conn.host or ""
-        self.use_gateway = host.lower().startswith(("http://", "https://")) or _coerce_bool(
-            extra.get("use_gateway", False), name="use_gateway"
-        )
+        if self.use_gateway in extra:
+            self.use_gateway = _coerce_bool(extra["use_gateway"], name="use_gateway")
+        else:
+            self.use_gateway = host.lower().startswith(("http://", "https://"))
 
         if self.use_gateway:
             register_remote_gateway_kernel_engine()
@@ -148,40 +168,32 @@ class KernelHook(BaseHook):
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
             raise ValueError(f"Invalid gateway URL: {host!r}")
 
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Put the token in the connection password or 'token' extra, not in the URL.")
+        
         if parsed.port is None and self.kernel_conn.port:
-            hostname = parsed.hostname
-            if hostname is None:
-                raise ValueError(f"Invalid gateway URL: {host!r}")
+            hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            parsed = parsed._replace(netloc=f"{hostname}:{self.kernel_conn.port}")
 
-            if ":" in hostname:
-                hostname = f"[{hostname}]"
-
-            netloc = hostname
-            if parsed.username is not None:
-                userinfo = parsed.username
-                if parsed.password is not None:
-                    userinfo = f"{userinfo}:{parsed.password}"
-                netloc = f"{userinfo}@{netloc}"
-
-            netloc = f"{netloc}:{self.kernel_conn.port}"
-            parsed = parsed._replace(netloc=netloc)
-
-        url = urlunsplit(parsed).rstrip("/")
-        token = self.kernel_conn.password or extra.get("token")
+        client_cert = extra.get("client_cert")
+        client_key = extra.get("client_key")
+        if bool(client_cert) != bool(client_key):
+            raise ValueError("'client_cert' and 'client_key' must be set together.")
 
         return GatewayKernelConnection(
-            url=url,
-            token=token,
+            url=urlunsplit(parsed).rstrip("/"),
+            token=self.kernel_conn.password or extra.get("token"),
             auth_scheme=extra.get("auth_scheme", "token"),
             auth_header_key=extra.get("auth_header_key", "Authorization"),
             verify_ssl=_coerce_bool(extra.get("verify_ssl", True), name="verify_ssl"),
             ca_certs=extra.get("ca_certs"),
-            client_cert=extra.get("client_cert"),
-            client_key=extra.get("client_key"),
-            request_timeout=extra.get("request_timeout"),
-            connect_timeout=extra.get("connect_timeout"),
+            client_cert=client_cert,
+            client_key=client_key,
+            request_timeout=_coerce_float(extra.get("request_timeout"), name="request_timeout"),
+            connect_timeout=_coerce_float(extra.get("connect_timeout"), name="connect_timeout"),
             kernel_id=extra.get("kernel_id"),
-            headers=extra.get("headers"),
+            headers=_coerce_headers(extra.get("headers")),
+            kernels_endpoint=extra.get("kernels_endpoint", "/api/kernels"),
         )
 
 
@@ -257,7 +269,6 @@ class RemoteKernelEngine(NBClientEngine):
         km.stdin_port = kwargs["kernel_stdin_port"]
         km.control_port = kwargs["kernel_control_port"]
         km.hb_port = kwargs["kernel_hb_port"]
-        km.ip = kwargs["kernel_ip"]
         km.session_key = kwargs["kernel_session_key"]
 
         # Exclude parameters that named differently downstream
