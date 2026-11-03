@@ -32,9 +32,11 @@ _POD_PREEMPTION_MAX_ATTEMPTS = 3
 from kubernetes.client import ApiClient, V1Pod, V1PodSecurityContext, V1PodStatus, models as k8s
 from kubernetes.client.exceptions import ApiException
 
+from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.models import DAG, DagModel, DagRun, TaskInstance
 from airflow.providers.cncf.kubernetes import pod_generator
 from airflow.providers.cncf.kubernetes.operators.pod import (
+    POD_IDENTIFIER_STATE_KEY,
     KubernetesPodOperator,
     PodEventType,
     _optionally_suppress,
@@ -63,16 +65,7 @@ from airflow.utils.types import DagRunType
 from tests_common.test_utils import db
 from tests_common.test_utils.dag import sync_dag_to_db
 from tests_common.test_utils.taskinstance import create_task_instance, get_template_context
-from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V_3_1_PLUS
-from airflow.exceptions import AirflowProviderDeprecationWarning
-
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V_3_1_PLUS, AIRFLOW_V_3_3_PLUS
-from airflow.providers.cncf.kubernetes.operators.pod import (
-    POD_IDENTIFIER_STATE_KEY,
-    KubernetesPodOperator,
-    PodEventType,
-    _optionally_suppress,
-)
 
 if AIRFLOW_V_3_0_PLUS or AIRFLOW_V_3_1_PLUS:
     from airflow.models.xcom import XComModel as XCom
@@ -4155,8 +4148,8 @@ class TestKubernetesPodOperatorDurableExecution:
         mock_find.assert_not_called()
         k.hook.get_pod.assert_called_once_with("prior-pod", "default")
         self.create_mock.assert_not_called()
-        assert result == running_pod 
-        
+        assert result == running_pod
+
     @pytest.mark.parametrize("pod_phase", [PodPhase.SUCCEEDED, PodPhase.FAILED])
     @patch(f"{KPO_MODULE}.KubernetesPodOperator.process_pod_deletion")
     def test_durable_reconnect_terminal_state_runs_existing_handling(
@@ -4457,3 +4450,25 @@ class TestKubernetesPodOperatorDurableExecution:
 
     def test_supports_durable_execution_marker(self):
         assert KubernetesPodOperator._KubernetesPodOperator__supports_durable_execution is True
+
+
+    def test_process_pod_deletion_passes_uid_precondition():
+        """Ensure process_pod_deletion includes UID precondition in V1DeleteOptions."""
+        k = KubernetesPodOperator(
+            task_id="test",
+            name="test-pod",
+            on_finish_action="delete_pod",
+        )
+        mock_pod = MagicMock()
+        mock_pod.metadata.name = "test-pod"
+        mock_pod.metadata.namespace = "default"
+        mock_pod.metadata.uid = "test-uid-789"
+        mock_pod.status.phase = "Succeeded"
+
+        with mock.patch.object(k.pod_manager, "delete_pod") as mock_delete:
+            k.process_pod_deletion(mock_pod)
+            mock_delete.assert_called_once()
+            _, kwargs = mock_delete.call_args
+            options = kwargs.get("options")
+            assert options is not None
+            assert options.preconditions.uid == "test-uid-789"

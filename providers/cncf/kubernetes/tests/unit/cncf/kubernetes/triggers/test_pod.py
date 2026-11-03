@@ -117,6 +117,7 @@ class TestKubernetesPodTrigger:
         assert kwargs_dict == {
             "pod_name": POD_NAME,
             "pod_namespace": NAMESPACE,
+            "pod_uid": None,
             "base_container_name": BASE_CONTAINER_NAME,
             "kubernetes_conn_id": CONN_ID,
             "connection_extras": None,
@@ -1112,3 +1113,22 @@ async def test_trigger_init_container_fast_fail():
     assert isinstance(result, TriggerEvent)
     assert result.payload["status"] == "failed"
     assert "Init container failing-init failed with exit code 1" in result.payload["message"]
+
+    @pytest.mark.asyncio
+    async def test_trigger_run_pod_uid_mismatch_yields_error():
+        """Trigger should yield an error event when live pod UID doesn't match expected UID."""
+        trigger = KubernetesPodTrigger(
+            pod_name="test-pod",
+            pod_namespace="default",
+            pod_uid="expected-uid-123",
+            trigger_start_time=timezone.utcnow(),
+        )
+        mock_pod = MagicMock()
+        mock_pod.metadata.uid = "different-uid-456"
+
+        with mock.patch.object(trigger.hook, "get_pod", new_callable=mock.AsyncMock, return_value=mock_pod):
+            generator = trigger.run()
+            event = await generator.asend(None)
+
+            assert event.payload["status"] == "error"
+            assert "Pod UID mismatch" in event.payload["message"]

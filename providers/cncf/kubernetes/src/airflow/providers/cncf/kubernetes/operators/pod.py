@@ -49,15 +49,12 @@ from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.providers.cncf.kubernetes import pod_generator
 from airflow.providers.cncf.kubernetes.backcompat.backwards_compat_converters import (
     convert_affinity,
-    convert_configmap,
     convert_env_vars,
     convert_env_vars_or_raise_error,
     convert_image_pull_secrets,
     convert_pod_runtime_info_env,
     convert_port,
     convert_toleration,
-    convert_volume,
-    convert_volume_mount,
 )
 from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode, KubernetesPodOperatorCallback
 from airflow.providers.cncf.kubernetes.hooks.kubernetes import KubernetesHook
@@ -1192,6 +1189,7 @@ class KubernetesPodOperator(BaseOperator):
         trigger = KubernetesPodTrigger(
             pod_name=self.pod.metadata.name,  # type: ignore[union-attr]
             pod_namespace=self.pod.metadata.namespace,  # type: ignore[union-attr]
+            pod_uid=pod.metadata.uid,
             trigger_start_time=trigger_start_time,
             kubernetes_conn_id=self.kubernetes_conn_id,
             init_container_logs=self.init_container_logs,
@@ -1635,7 +1633,7 @@ class KubernetesPodOperator(BaseOperator):
         if self.KILL_ISTIO_PROXY_SUCCESS_MSG not in output_str:
             raise AirflowException("Error while deleting istio-proxy sidecar: %s", output_str)
 
-    def process_pod_deletion(self, pod: k8s.V1Pod, *, reraise=True) -> bool:
+    def process_pod_deletion_(self, pod: k8s.V1Pod, *, reraise=True) -> bool:
         with _optionally_suppress(reraise=reraise):
             if pod is not None:
                 should_delete_pod = (
@@ -1657,6 +1655,54 @@ class KubernetesPodOperator(BaseOperator):
                     self.log.info("Deleting pod: %s", pod.metadata.name)
                     self.pod_manager.delete_pod(pod)
                     return True
+                self.log.info("Skipping deleting pod: %s", pod.metadata.name)
+
+        return False
+
+    def process_pod_deletion(self, pod: k8s.V1Pod, *, reraise=True) -> bool:
+        with _optionally_suppress(reraise=reraise):
+            if pod is not None:
+                should_delete_pod = (
+                    (self.on_finish_action == OnFinishAction.DELETE_POD)
+                    or (
+                        self.on_finish_action == OnFinishAction.DELETE_SUCCEEDED_POD
+                        and (
+                            pod.status.phase == PodPhase.SUCCEEDED
+                            or container_is_succeeded(pod, self.base_container_name)
+                        )
+                    )
+                    or (
+                        self.on_finish_action == OnFinishAction.DELETE_ACTIVE_POD
+                        and (pod.status.phase == PodPhase.RUNNING or pod.status.phase == PodPhase.PENDING)
+                    )
+                )
+
+                if should_delete_pod:
+                    self.log.info("Deleting pod: %s", pod.metadata.name)
+
+                    # Build delete options with preconditions if pod has a UID
+                    delete_options = None
+                    if pod.metadata and pod.metadata.uid:
+                        delete_options = k8s.V1DeleteOptions(
+                            preconditions=k8s.V1Preconditions(uid=pod.metadata.uid)
+                        )
+
+                    try:
+                        self.pod_manager.delete_pod(pod, options=delete_options)
+                        return True
+                    except ApiException as e:
+                        # 404: already deleted
+                        # 409: precondition failed (UID mismatch, another pod took the name)
+                        if e.status in (404, 409):
+                            self.log.info(
+                                "Pod %s in namespace %s already deleted or replaced (status: %s).",
+                                pod.metadata.name,
+                                pod.metadata.namespace,
+                                e.status,
+                            )
+                            return False
+                        raise
+
                 self.log.info("Skipping deleting pod: %s", pod.metadata.name)
 
         return False
