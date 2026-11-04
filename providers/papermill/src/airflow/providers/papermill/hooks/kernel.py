@@ -70,18 +70,26 @@ class KernelConnection:
     session_key: str
 
 
-def _coerce_bool(value, *, name: str) -> bool:
+def _coerce_bool(value, *, name: str, default: bool | None = None) -> bool:
     """Convert a connection setting to a Boolean without treating 'false' as True."""
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f"Value for {name} cannot be None")
+
     if isinstance(value, bool):
         return value
+
     if isinstance(value, str):
         normalized = value.strip().lower()
-        if normalized in {"true", "1", "yes", "on"}:
+        if normalized in {"true", "1", "yes", "on", "t", "y", "enable", "enabled"}:
             return True
-        if normalized in {"false", "0", "no", "off"}:
+        if normalized in {"false", "0", "no", "off", "f", "n", "disable", "disabled"}:
             return False
-    if isinstance(value, int) and value in {0, 1}:
+
+    if isinstance(value, (int, float)) and value in {0, 1, 0.0, 1.0}:
         return bool(value)
+
     raise ValueError(f"Invalid Boolean value for {name}: {value!r}")
 
 def _coerce_float(value, *, name: str) -> float | None:
@@ -171,21 +179,24 @@ class KernelHook(BaseHook):
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("Put the token in the connection password or 'token' extra, not in the URL.")
         
+        if parsed.query or parsed.fragment:
+            raise ValueError("The gateway URL must not contain a query string or fragment.")
+        
         if parsed.port is None and self.kernel_conn.port:
             hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
             parsed = parsed._replace(netloc=f"{hostname}:{self.kernel_conn.port}")
 
         client_cert = extra.get("client_cert")
         client_key = extra.get("client_key")
-        if bool(client_cert) != bool(client_key):
-            raise ValueError("'client_cert' and 'client_key' must be set together.")
+        if client_key and not client_cert:
+            raise ValueError("'client_key' requires 'client_cert'.")
 
         return GatewayKernelConnection(
             url=urlunsplit(parsed).rstrip("/"),
             token=self.kernel_conn.password or extra.get("token"),
             auth_scheme=extra.get("auth_scheme", "token"),
             auth_header_key=extra.get("auth_header_key", "Authorization"),
-            verify_ssl=_coerce_bool(extra.get("verify_ssl", True), name="verify_ssl"),
+            verify_ssl=_coerce_bool(extra.get("verify_ssl"), name="verify_ssl", default=True),
             ca_certs=extra.get("ca_certs"),
             client_cert=client_cert,
             client_key=client_key,

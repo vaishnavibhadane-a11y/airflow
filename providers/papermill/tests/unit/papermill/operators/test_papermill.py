@@ -178,9 +178,7 @@ class TestPapermillOperator:
             kernel_ip="127.0.0.1",
         )
 
-    @patch(
-    "airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine"
-    )
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
     @patch("airflow.providers.papermill.hooks.kernel.KernelHook.get_connection")
     @patch("airflow.providers.papermill.operators.papermill.pm")
     def test_execute_gateway_kernel(self, mock_papermill, kernel_hook, mock_gateway_register):
@@ -241,9 +239,37 @@ class TestPapermillOperator:
             gateway_connect_timeout=None,
             gateway_kernel_id=None,
             gateway_headers=None,
+            gateway_kernels_endpoint="/api/kernels",
         )
 
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    @patch("airflow.providers.papermill.hooks.kernel.KernelHook.get_connection")
+    @patch("airflow.providers.papermill.operators.papermill.pm")
+    def test_execute_gateway_kernel_forwards_custom_kernels_endpoint(
+        self, mock_papermill, kernel_hook, mock_gateway_register
+    ):
+        """The real hook parses the connection, so this covers hook -> operator end to end."""
+        from airflow.providers.papermill.operators.papermill import PapermillOperator
 
+        conn = MagicMock()
+        conn.host = "https://gateway.example.com"
+        conn.port = None
+        conn.password = "gateway-token"
+        conn.extra_dejson = {"kernels_endpoint": "/custom/kernels"}
+        kernel_hook.return_value = conn
+
+        op = PapermillOperator(
+            input_nb="/tmp/input.ipynb",
+            output_nb="/tmp/output.ipynb",
+            task_id="papermill_gateway_endpoint_test",
+            kernel_conn_id="jupyter_kernel_default",
+        )
+        op.execute(context={})
+
+        kwargs = mock_papermill.execute_notebook.call_args.kwargs
+        assert kwargs["gateway_kernels_endpoint"] == "/custom/kernels"
+        assert kwargs["gateway_url"] == "https://gateway.example.com"
+        assert kwargs["gateway_token"] == "gateway-token"
 
     @patch("airflow.providers.papermill.operators.papermill.pm")
     def test_execute_with_log_output(self, mock_papermill):

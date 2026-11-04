@@ -1,19 +1,20 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
 pytest.importorskip("jupyter_server")
 
-from airflow.providers.papermill.hooks.gateway_kernel import configure_gateway_client
+from airflow.providers.papermill.hooks.gateway_kernel import configure_gateway_client  # noqa: E402
 
 
 @pytest.fixture
 def gateway_client_mock(monkeypatch):
     from airflow.providers.papermill.hooks import gateway_kernel
 
-    client = SimpleNamespace()
+    client = Mock(spec=["init_connection_args", "_connection_args"])
+    client._connection_args = {}
     clear_instance = Mock()
 
     monkeypatch.setattr(
@@ -50,6 +51,7 @@ def test_configure_gateway_client_sets_https_and_connection_options(
     )
 
     clear_instance.assert_called_once_with()
+    client.init_connection_args.assert_called_once_with()
     assert result is client
     assert client.url == "https://jupyter.example.com/user/alice"
     assert client.ws_url == "wss://jupyter.example.com/user/alice"
@@ -86,9 +88,9 @@ def test_configure_gateway_client_supports_disabled_ssl_verification(
 
     assert client.validate_cert is False
     assert client.auth_token == "test-token"
-    assert not hasattr(client, "ca_certs")
-    assert not hasattr(client, "client_cert")
-    assert not hasattr(client, "client_key")
+    assert client.ca_certs is None
+    assert client.client_cert is None
+    assert client.client_key is None
 
 
 def test_configure_gateway_client_resets_previous_configuration():
@@ -127,9 +129,12 @@ def engine_mocks(monkeypatch):
 
     manager = Mock()
     manager.has_kernel = True
-    manager.owns_kernel = True
     manager.start_kernel = Mock()
     manager.shutdown_kernel = Mock()
+
+    def make_manager(*, owns_kernel=True):
+        manager.owns_kernel = owns_kernel
+        return manager
 
     client = Mock()
     client.kc = Mock()
@@ -143,7 +148,7 @@ def engine_mocks(monkeypatch):
     monkeypatch.setattr(
         gateway_kernel,
         "PapermillGatewayKernelManager",
-        Mock(return_value=manager),
+        Mock(side_effect=make_manager),
     )
     monkeypatch.setattr(
         gateway_kernel,
@@ -159,15 +164,8 @@ def engine_mocks(monkeypatch):
     return gateway_kernel, manager, client
 
 
-def test_gateway_engine_starts_and_shuts_down_owned_kernel(
-    monkeypatch, engine_mocks
-):
+def test_gateway_engine_starts_and_shuts_down_owned_kernel(engine_mocks):
     gateway_kernel, manager, client = engine_mocks
-    monkeypatch.setattr(
-        gateway_kernel,
-        "configure_gateway_client",
-        Mock(),
-    )
 
     result = gateway_kernel.GatewayKernelEngine.execute_managed_notebook(
         nb_man=Mock(),
@@ -181,7 +179,7 @@ def test_gateway_engine_starts_and_shuts_down_owned_kernel(
         url="https://jupyter.example.com",
         token="test-token",
     )
-    gateway_kernel.PapermillGatewayKernelManager.assert_called_once_with()
+    gateway_kernel.PapermillGatewayKernelManager.assert_called_once_with(owns_kernel=True)
     gateway_kernel.PapermillNotebookClient.assert_called_once()
     client.execute.assert_called_once_with(cleanup_kc=True)
     manager.shutdown_kernel.assert_called_once_with(now=True)
@@ -205,6 +203,7 @@ def test_gateway_engine_attaches_without_shutting_down_existing_kernel(
     client.execute.assert_called_once_with(cleanup_kc=False)
     client.kc.stop_channels.assert_called_once_with()
 
+
 def test_gateway_engine_shuts_down_owned_kernel_on_execution_failure(
     engine_mocks,
 ):
@@ -220,6 +219,7 @@ def test_gateway_engine_shuts_down_owned_kernel_on_execution_failure(
         )
 
     manager.shutdown_kernel.assert_called_once_with(now=True)
+
 
 def test_gateway_engine_raises_when_existing_kernel_is_missing(
     engine_mocks, monkeypatch
@@ -247,6 +247,7 @@ def test_gateway_engine_raises_when_existing_kernel_is_missing(
     gateway_kernel.PapermillNotebookClient.assert_not_called()
     manager.shutdown_kernel.assert_not_called()
 
+
 def test_configure_gateway_client_passes_ca_certs_without_client_certificate():
     from jupyter_server.gateway.gateway_client import GatewayClient
 
@@ -267,3 +268,69 @@ def test_configure_gateway_client_passes_ca_certs_without_client_certificate():
         assert not args.get("client_cert")
     finally:
         GatewayClient.clear_instance()
+
+
+def test_gateway_engine_rejects_unknown_gateway_arguments(engine_mocks):
+    gateway_kernel, _, _ = engine_mocks
+
+    with pytest.raises(TypeError, match="gateway_bogus|bogus"):
+        gateway_kernel.GatewayKernelEngine.execute_managed_notebook(
+            nb_man=Mock(),
+            kernel_name="python3",
+            gateway_url="https://jupyter.example.com",
+            gateway_bogus=1,
+        )
+
+
+def test_kernel_manager_respects_owns_kernel_false():
+    """Regression: a redeclared ``owns_kernel`` trait silently stayed True."""
+    from jupyter_server.gateway.gateway_client import GatewayClient
+
+    from airflow.providers.papermill.hooks.gateway_kernel import PapermillGatewayKernelManager
+
+    try:
+        configure_gateway_client(url="http://127.0.0.1:8888")
+        assert PapermillGatewayKernelManager(owns_kernel=False).owns_kernel is False
+        assert PapermillGatewayKernelManager().owns_kernel is True
+    finally:
+        GatewayClient.clear_instance()
+
+
+@pytest.mark.parametrize(
+    ("verify_ssl", "expected_cert_reqs"),
+    [(True, None), (False, "CERT_NONE")],
+)
+def test_client_websocket_sends_auth_header_and_ssl_options(monkeypatch, verify_ssl, expected_cert_reqs):
+    """Regression: the override was named ``start_channel`` and never ran (websocket got 403)."""
+    import ssl
+
+    from jupyter_core.utils import run_sync
+    from jupyter_server.gateway.gateway_client import GatewayClient
+
+    from airflow.providers.papermill.hooks import gateway_kernel
+
+    create_connection = Mock(side_effect=RuntimeError("stop after connect"))
+    monkeypatch.setattr(gateway_kernel.websocket, "create_connection", create_connection)
+
+    try:
+        configure_gateway_client(
+            url="https://gateway.example.com",
+            token="secret",
+            verify_ssl=verify_ssl,
+            kernels_endpoint="/api/kernels",
+        )
+        kc = gateway_kernel.PapermillGatewayKernelClient(kernel_id="abc")
+        with pytest.raises(RuntimeError, match="stop after connect"):
+            run_sync(kc.start_channels)()
+        kc.stop_channels()  # must not raise when the websocket never opened
+    finally:
+        GatewayClient.clear_instance()
+
+    (ws_url,), kwargs = create_connection.call_args
+    assert ws_url == "wss://gateway.example.com/api/kernels/abc/channels"
+    assert kwargs["header"]["Authorization"] == "token secret"
+    if expected_cert_reqs:
+        assert kwargs["sslopt"]["cert_reqs"] == ssl.CERT_NONE
+        assert kwargs["sslopt"]["check_hostname"] is False
+    else:
+        assert "cert_reqs" not in kwargs["sslopt"]

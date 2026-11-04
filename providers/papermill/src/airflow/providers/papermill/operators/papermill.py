@@ -138,6 +138,7 @@ class PapermillOperator(BaseOperator):
                     "gateway_connect_timeout": kernel_connection.connect_timeout,
                     "gateway_kernel_id": kernel_connection.kernel_id,
                     "gateway_headers": kernel_connection.headers,
+                    "gateway_kernels_endpoint": kernel_connection.kernels_endpoint,
                 }
             else:
                 engine_name = REMOTE_KERNEL_ENGINE

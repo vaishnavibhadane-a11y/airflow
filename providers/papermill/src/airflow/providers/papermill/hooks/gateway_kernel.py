@@ -45,7 +45,7 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
     Upstream ``start_channels`` opens the websocket without the auth headers used for REST calls and ignores ``validate_cert=False``
     """
 
-    async def start_channel(self, shell=True, iopub=True, stdin=True, hb=True, control=True):
+    async def start_channels(self, shell=True, iopub=True, stdin=True, hb=True, control=True):
         gateway = GatewayClient.instance()
         ws_url = url_path_join(
             gateway.ws_url or "", gateway.kernels_endpoint, url_escape(str(self.kernel_id)), "channels"
@@ -58,6 +58,7 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
         if not gateway.validate_cert:
             sslopt.update(cert_reqs=ssl.CERT_NONE, check_hostname=False)
 
+        self._channels_stopped = False
         self.channel_socket = websocket.create_connection(
             ws_url,
             timeout=gateway.KERNEL_LAUNCH_TIMEOUT,
@@ -76,24 +77,29 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
             self.response_router.start()
         except BaseException:
             self.channel_socket.close()
+            self.channel_socket = None 
             raise
 
     def stop_channels(self):
-        super(GatewayKernelClient, self).stop_channels()
-        if self._channels_stopped:
+        if getattr(self, "_channels_stopped", True):
             return
         self._channels_stopped = True
-        if self.channel_socket is not None:
-            self.channel_socket.close()
-        if self.response_router is not None:
+        if getattr(self, "channel_socket", None) is None:
+            return
+        super(GatewayKernelClient, self).stop_channels()
+        self.channel_socket.close()
+        if getattr(self, "response_router", None) is not None:
             self.response_router.join()
+        if getattr(self, "_channel_queues", None):
+            self._channel_queues.clear()
+            self._channel_queues = None
 
 class PapermillGatewayKernelManager(GatewayKernelManager):
     """Gateway kernel manager that can attach to an existing kernel without shutting it down."""
  
     client_class = DottedObjectName(f"{__name__}.PapermillGatewayKernelClient")
     client_factory = Type(klass=PapermillGatewayKernelClient)
-    owns_kernel = Bool(True, help="False when attached to an existing kernel, which must not be shut down.")
+    
  
     async def shutdown_kernel(self, now=False, restart=False):
         if self.owns_kernel:
@@ -147,7 +153,7 @@ def configure_gateway_client(
 
 _GATEWAY_ARGS = frozenset(inspect.signature(configure_gateway_client).parameters) | {"kernel_id"}
 
-class GatewayKernelEnginer(NBClientEngine):
+class GatewayKernelEngine(NBClientEngine):
     """Papermill engine that runs the notebook on a kernel behind a Jupyter server or gateway."""
 
     @classmethod
@@ -165,7 +171,7 @@ class GatewayKernelEnginer(NBClientEngine):
         gateway_args = {
             key.removeprefix("gateway_"): kwargs.pop(key) for key in list(kwargs) if key.startswith("gateway_")
         }
-        if unknown := gateway_args.key() - _GATEWAY_ARGS:
+        if unknown := gateway_args.keys() - _GATEWAY_ARGS:
             raise TypeError(f"Unexpected gateway arguments: {sorted(unknown)}")
         kernel_id = gateway_args.pop("kernel_id", None)
         configure_gateway_client(**gateway_args)
@@ -188,7 +194,9 @@ class GatewayKernelEnginer(NBClientEngine):
         try:
             run_sync(km.start_kernel)(kernel_id=kernel_id, kernel_name=kernel_name)
             if not km.has_kernel:
-                raise ValueError(f"Kernel {kernel_id!r} not found at {GatewayClient.instance().url}.")
+                raise ValueError(
+                    f"Kernel {kernel_id!r} was not found on the gateway at {GatewayClient.instance().url}."
+                )
             client = PapermillNotebookClient(nb_man, km=km, **final_kwargs)
             return client.execute(cleanup_kc=km.owns_kernel)
         finally:
