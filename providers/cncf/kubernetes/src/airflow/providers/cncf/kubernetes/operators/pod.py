@@ -1637,32 +1637,6 @@ class KubernetesPodOperator(BaseOperator):
         if self.KILL_ISTIO_PROXY_SUCCESS_MSG not in output_str:
             raise AirflowException("Error while deleting istio-proxy sidecar: %s", output_str)
 
-    def process_pod_deletion_(self, pod: k8s.V1Pod, *, reraise=True) -> bool:
-        with _optionally_suppress(reraise=reraise):
-            if pod is not None:
-                should_delete_pod = (
-                    (self.on_finish_action == OnFinishAction.DELETE_POD)
-                    or (
-                        self.on_finish_action == OnFinishAction.DELETE_SUCCEEDED_POD
-                        and (
-                            pod.status.phase == PodPhase.SUCCEEDED
-                            or container_is_succeeded(pod, self.base_container_name)
-                        )
-                    )
-                    or (
-                        self.on_finish_action == OnFinishAction.DELETE_ACTIVE_POD
-                        and (pod.status.phase == PodPhase.RUNNING or pod.status.phase == PodPhase.PENDING)
-                    )
-                )
-
-                if should_delete_pod:
-                    self.log.info("Deleting pod: %s", pod.metadata.name)
-                    self.pod_manager.delete_pod(pod)
-                    return True
-                self.log.info("Skipping deleting pod: %s", pod.metadata.name)
-
-        return False
-
     def process_pod_deletion(self, pod: k8s.V1Pod, *, reraise=True) -> bool:
         with _optionally_suppress(reraise=reraise):
             if pod is not None:

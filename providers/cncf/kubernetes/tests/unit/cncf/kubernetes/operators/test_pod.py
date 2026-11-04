@@ -36,7 +36,6 @@ from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.models import DAG, DagModel, DagRun, TaskInstance
 from airflow.providers.cncf.kubernetes import pod_generator
 from airflow.providers.cncf.kubernetes.operators.pod import (
-    POD_IDENTIFIER_STATE_KEY,
     KubernetesPodOperator,
     PodEventType,
     _optionally_suppress,
@@ -69,7 +68,6 @@ from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V_3_1_PLUS, AIRFLOW_V_3_3_PLUS
 from airflow.providers.cncf.kubernetes.operators.pod import (
-    POD_IDENTIFIER_STATE_KEY,
     KubernetesPodOperator,
     PodEventType,
     _optionally_suppress,
@@ -788,7 +786,7 @@ class TestKubernetesPodOperator:
 
         # Assert deletion side-effect behavior
         if should_delete:
-            delete_pod_mock.assert_called_once_with(pod)
+            delete_pod_mock.assert_called_once_with(pod, options=mock.ANY)
         else:
             delete_pod_mock.assert_not_called()
 
@@ -4121,8 +4119,7 @@ class TestKubernetesPodOperatorDurableExecution:
 
         mock_find.assert_called_once()
         self.create_mock.assert_called_once_with(pod=mock_pod_request_obj)
-        task_state_store.set.assert_called_once_with(
-            POD_IDENTIFIER_STATE_KEY,
+        task_state_store.set.assert_called_once_with("pod_identifier", 
             {"name": "test-pod", "namespace": "default", "uid": "test-pod-uid"},
         )
         assert result == mock_pod_request_obj
@@ -4234,8 +4231,7 @@ class TestKubernetesPodOperatorDurableExecution:
         mock_find.assert_called_once()
         mock_process_pod_deletion.assert_not_called()
         self.create_mock.assert_called_once_with(pod=mock_pod_request_obj)
-        task_state_store.set.assert_called_once_with(
-            POD_IDENTIFIER_STATE_KEY,
+        task_state_store.set.assert_called_once_with("pod_identifier", 
             {"name": "new-pod", "namespace": "default", "uid": "new-pod-uid"},
         )
         assert result == mock_pod_request_obj
@@ -4286,8 +4282,7 @@ class TestKubernetesPodOperatorDurableExecution:
 
         mock_find.assert_called_once_with("default", context=context)
         self.create_mock.assert_called_once_with(pod=pod_request_obj)
-        task_state_store.set.assert_called_once_with(
-            POD_IDENTIFIER_STATE_KEY,
+        task_state_store.set.assert_called_once_with("pod_identifier", 
             {"name": "new-pod", "namespace": "default", "uid": "new-pod-uid"},
         )
         assert result == pod_request_obj
@@ -4312,8 +4307,7 @@ class TestKubernetesPodOperatorDurableExecution:
         k.hook.get_pod.assert_not_called()
         mock_find.assert_called_once_with("old-ns", context=context)
         self.create_mock.assert_not_called()
-        task_state_store.set.assert_called_once_with(
-            POD_IDENTIFIER_STATE_KEY,
+        task_state_store.set.assert_called_once_with("pod_identifier", 
             {"name": "prior-pod", "namespace": "old-ns", "uid": "prior-pod-uid"},
         )
         assert result == running_pod
@@ -4460,7 +4454,7 @@ class TestKubernetesPodOperatorDurableExecution:
         assert KubernetesPodOperator._KubernetesPodOperator__supports_durable_execution is True
 
 
-    def test_process_pod_deletion_passes_uid_precondition():
+    def test_process_pod_deletion_passes_uid_precondition(self):
         """Ensure process_pod_deletion includes UID precondition in V1DeleteOptions."""
         k = KubernetesPodOperator(
             task_id="test",
