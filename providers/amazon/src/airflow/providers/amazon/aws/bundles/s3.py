@@ -24,7 +24,8 @@ import structlog
 from airflow.dag_processing.bundles.base import BaseDagBundle
 from airflow.providers.amazon.aws.hooks.base_aws import AwsBaseHook
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
-from airflow.providers.common.compat.sdk import AirflowException
+from airflow.providers.common.compat.dag_bundles import stage_bundle_from_archive
+from airflow.providers.common.compat.sdk import AirflowException, AirflowNotFoundException
 
 
 class S3DagBundle(BaseDagBundle):
@@ -35,8 +36,9 @@ class S3DagBundle(BaseDagBundle):
 
     :param aws_conn_id: Airflow connection ID for AWS.  Defaults to AwsBaseHook.default_conn_name.
     :param bucket_name: The name of the S3 bucket containing the Dag files.
-    :param prefix:  Optional subdirectory within the S3 bucket where the Dags are stored.
-                    If None, Dags are assumed to be at the root of the bucket (Optional).
+    :param prefix: Optional subdirectory within the S3 bucket where the Dags are stored.
+    :param archive_key: Optional key of a ``.tar.gz`` archive containing the Dags. Mutually exclusive with
+        ``prefix``.
     """
 
     supports_versioning = False
@@ -47,12 +49,16 @@ class S3DagBundle(BaseDagBundle):
         aws_conn_id: str = AwsBaseHook.default_conn_name,
         bucket_name: str,
         prefix: str = "",
+        archive_key: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.aws_conn_id = aws_conn_id
         self.bucket_name = bucket_name
         self.prefix = prefix
+        self.archive_key = archive_key
+        if self.prefix and self.archive_key:
+            raise ValueError("Only one of prefix or archive_key can be configured.")
         # Local path where S3 Dags are downloaded
         self.s3_dags_dir: Path = self.base_dir
 
@@ -62,6 +68,7 @@ class S3DagBundle(BaseDagBundle):
             version=self.version,
             bucket_name=self.bucket_name,
             prefix=self.prefix,
+            archive_key=self.archive_key,
             aws_conn_id=self.aws_conn_id,
         )
         self._s3_hook: S3Hook | None = None
@@ -78,7 +85,12 @@ class S3DagBundle(BaseDagBundle):
             if not self.s3_hook.check_for_bucket(bucket_name=self.bucket_name):
                 raise AirflowException(f"S3 bucket '{self.bucket_name}' does not exist.")
 
-            if self.prefix:
+            if self.archive_key:
+                if self.s3_hook.head_object(key=self.archive_key, bucket_name=self.bucket_name) is None:
+                    raise AirflowNotFoundException(
+                        f"S3 archive 's3://{self.bucket_name}/{self.archive_key}' does not exist."
+                    )
+            elif self.prefix:
                 # don't check when prefix is ""
                 if not self.s3_hook.check_for_prefix(
                     bucket_name=self.bucket_name, prefix=self.prefix, delimiter="/"
@@ -107,6 +119,7 @@ class S3DagBundle(BaseDagBundle):
             f"name={self.name!r}, "
             f"bucket_name={self.bucket_name!r}, "
             f"prefix={self.prefix!r}, "
+            f"archive_key={self.archive_key!r}, "
             f"version={self.version!r}"
             f")>"
         )
@@ -126,15 +139,41 @@ class S3DagBundle(BaseDagBundle):
             raise AirflowException("Refreshing a specific version is not supported")
 
         with self.lock():
-            self._log.debug(
-                "Downloading Dags from s3://%s/%s to %s", self.bucket_name, self.prefix, self.s3_dags_dir
+            if self.archive_key:
+                self._refresh_from_archive()
+            else:
+                self._log.debug(
+                    "Downloading Dags from s3://%s/%s to %s", self.bucket_name, self.prefix, self.s3_dags_dir
+                )
+                self.s3_hook.sync_to_local_dir(
+                    bucket_name=self.bucket_name,
+                    s3_prefix=self.prefix,
+                    local_dir=self.s3_dags_dir,
+                    delete_stale=True,
+                )
+
+    def _refresh_from_archive(self) -> None:
+        if self.archive_key is None:
+            raise ValueError("archive_key must be configured before staging an archive.")
+        metadata = self.s3_hook.head_object(key=self.archive_key, bucket_name=self.bucket_name)
+        if metadata is None:
+            raise AirflowNotFoundException(
+                f"S3 archive 's3://{self.bucket_name}/{self.archive_key}' does not exist."
             )
-            self.s3_hook.sync_to_local_dir(
-                bucket_name=self.bucket_name,
-                s3_prefix=self.prefix,
-                local_dir=self.s3_dags_dir,
-                delete_stale=True,
-            )
+        archive_version = metadata["ETag"]
+        self._log.debug(
+            "Staging Dags from archive s3://%s/%s to %s",
+            self.bucket_name,
+            self.archive_key,
+            self.s3_dags_dir,
+        )
+        stage_bundle_from_archive(
+            archive_version=archive_version,
+            destination=self.s3_dags_dir,
+            download_archive=lambda destination: self.s3_hook.get_conn().download_file(
+                self.bucket_name, self.archive_key, str(destination)
+            ),
+        )
 
     def view_url(self, version: str | None = None) -> str | None:
         """
@@ -159,7 +198,9 @@ class S3DagBundle(BaseDagBundle):
         if self.s3_hook.region_name:
             url += f".{self.s3_hook.region_name}"
         url += ".amazonaws.com"
-        if self.prefix:
+        if self.archive_key:
+            url += f"/{self.archive_key}"
+        elif self.prefix:
             url += f"/{self.prefix}"
 
         return url

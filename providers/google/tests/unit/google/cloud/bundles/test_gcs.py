@@ -70,6 +70,43 @@ class TestGCSDagBundle:
             url == f"https://console.cloud.google.com/storage/browser/{GCS_BUCKET_NAME}/{GCS_BUCKET_PREFIX}"
         )
 
+    def test_archive_key_and_prefix_are_mutually_exclusive(self):
+        with pytest.raises(ValueError, match="Only one of prefix or archive_key can be configured"):
+            GCSDagBundle(
+                name="test",
+                gcp_conn_id=GCP_CONN_ID,
+                bucket_name=GCS_BUCKET_NAME,
+                prefix=GCS_BUCKET_PREFIX,
+                archive_key="dags.tar.gz",
+            )
+
+    @patch("airflow.providers.google.cloud.bundles.gcs.stage_bundle_from_archive")
+    @patch("airflow.providers.google.cloud.bundles.gcs.GCSDagBundle.gcs_hook", new_callable=PropertyMock)
+    def test_archive_staging_uses_etag_and_downloads_archive(
+        self, mock_gcs_hook_property, mock_stage_bundle_from_archive, tmp_path
+    ):
+        mock_hook = MagicMock()
+        mock_gcs_hook_property.return_value = mock_hook
+        archive = MagicMock(etag="archive-v1")
+        mock_hook.get_conn.return_value.bucket.return_value.get_blob.return_value = archive
+        bundle = GCSDagBundle(
+            name="test",
+            gcp_conn_id=GCP_CONN_ID,
+            bucket_name=GCS_BUCKET_NAME,
+            archive_key="bundles/dags.tar.gz",
+        )
+
+        bundle.refresh()
+
+        assert mock_stage_bundle_from_archive.call_args.kwargs["archive_version"] == "archive-v1"
+        download_archive = mock_stage_bundle_from_archive.call_args.kwargs["download_archive"]
+        download_archive(tmp_path / "archive.tar.gz")
+        mock_hook.download.assert_called_once_with(
+            bucket_name=GCS_BUCKET_NAME,
+            object_name="bundles/dags.tar.gz",
+            filename=str(tmp_path / "archive.tar.gz"),
+        )
+
     def test_supports_versioning(self):
         bundle = GCSDagBundle(
             name="test", gcp_conn_id=GCP_CONN_ID, prefix=GCS_BUCKET_PREFIX, bucket_name=GCS_BUCKET_NAME

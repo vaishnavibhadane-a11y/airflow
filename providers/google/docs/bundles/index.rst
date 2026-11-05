@@ -45,3 +45,28 @@ Example of using the GCSDagBundle:
         }
       }
     ]'
+
+Archive staging
+---------------
+
+For bundles with many small files, you can publish a complete ``.tar.gz`` archive and configure
+``archive_key`` instead of ``prefix``. Airflow checks the archive ETag on refresh and only downloads
+and extracts it when that value changes. The extracted archive replaces the local bundle atomically.
+
+``archive_key`` and ``prefix`` are mutually exclusive. The archive is the only source of Dag files
+when ``archive_key`` is set.
+
+.. code-block:: bash
+
+    export AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST='[
+      {
+        "name": "my-gcs-dags",
+        "classpath": "airflow.providers.google.cloud.bundles.gcs.GCSDagBundle",
+        "kwargs": {
+          "gcp_conn_id": "google_cloud_default",
+          "bucket_name": "my-airflow-bucket",
+          "archive_key": "bundles/dags.tar.gz",
+          "refresh_interval": 60
+        }
+      }
+    ]'
