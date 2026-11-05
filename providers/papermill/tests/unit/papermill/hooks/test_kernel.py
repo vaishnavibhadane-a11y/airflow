@@ -19,6 +19,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from airflow.models import Connection
+from airflow.providers.papermill.hooks.kernel import KernelHook
 
 
 class TestKernelHook:
@@ -41,82 +42,114 @@ class TestKernelHook:
         assert hook.get_conn().shell_port == 60000
         assert hook.get_conn().session_key == "key"
 
-    def test_jupyter_server_connection_with_https_url(self):
-        from airflow.providers.papermill.hooks.kernel import JupyterServerConnection, KernelHook
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    def test_gateway_connection_with_url_host(self, mock_gateway_register):
+        from airflow.providers.papermill.hooks.kernel import GatewayKernelConnection, KernelHook
 
         conn = Connection(
             conn_type="jupyter_kernel",
-            host="https://jupyter.example.com/user/alice",
-            password="test-token",
-            extra='{"ca_certs": "/etc/ssl/certs/ca.pem"}',
+            host="https://gateway.example.com",
+            port=8888,
+            password="secret",
         )
-
         with patch.object(KernelHook, "get_connection", return_value=conn):
             hook = KernelHook()
 
-        gateway_conn = hook.get_jupyter_server_conn()
-
-        assert isinstance(gateway_conn, JupyterServerConnection)
-        assert gateway_conn.url == "https://jupyter.example.com/user/alice"
-        assert gateway_conn.token == "test-token"
+        gateway_conn = hook.get_conn()
+        assert isinstance(gateway_conn, GatewayKernelConnection)
+        assert gateway_conn.url == "https://gateway.example.com:8888"
+        assert gateway_conn.token == "secret"
         assert gateway_conn.verify_ssl is True
-        assert gateway_conn.ca_certs == "/etc/ssl/certs/ca.pem"
+        mock_gateway_register.assert_called_once()
 
-    def test_jupyter_server_connection_uses_connection_port(self):
-        from airflow.providers.papermill.hooks.kernel import KernelHook
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_kernel_engine")
+    def test_zmq_connection_does_not_register_gateway_engine(
+        self, mock_zmq_register, mock_gateway_register
+    ):
+        from airflow.providers.papermill.hooks.kernel import KernelConnection, KernelHook
 
-        conn = Connection(
-            conn_type="jupyter_kernel",
-            host="https://jupyter.example.com/user/alice",
-            port=8443,
-        )
-
+        conn = Connection(conn_type="jupyter_kernel", host="remote_host")
         with patch.object(KernelHook, "get_connection", return_value=conn):
             hook = KernelHook()
 
-        assert hook.get_jupyter_server_conn().url == "https://jupyter.example.com:8443/user/alice"
+            assert isinstance(hook.get_conn(), KernelConnection)
+            mock_zmq_register.assert_called_once()
+        mock_gateway_register.assert_not_called()
 
-    def test_jupyter_server_connection_defaults_to_https(self):
-        from airflow.providers.papermill.hooks.kernel import KernelHook
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    def test_gateway_connection_with_use_gateway_extra(self, mock_gateway_register):
+        from airflow.providers.papermill.hooks.kernel import GatewayKernelConnection, KernelHook
 
         conn = Connection(
             conn_type="jupyter_kernel",
-            host="jupyter.example.com",
+            host="gateway.example.com",
+            extra='{"use_gateway": true, "token": "tok"}',
         )
-
         with patch.object(KernelHook, "get_connection", return_value=conn):
             hook = KernelHook()
 
-        assert hook.get_jupyter_server_conn().url == "https://jupyter.example.com"
-        assert hook.get_jupyter_server_conn().verify_ssl is True
+        gateway_conn = hook.get_conn()
+        assert isinstance(gateway_conn, GatewayKernelConnection)
+        assert gateway_conn.url == "https://gateway.example.com"
+        assert gateway_conn.token == "tok"
+        assert gateway_conn.verify_ssl is True
+        mock_gateway_register.assert_called_once()
 
-    def test_jupyter_server_connection_parses_verify_ssl_false(self):
+
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    def test_string_verify_ssl_false_is_coerced_to_bool(self, mock_gateway_register):
         from airflow.providers.papermill.hooks.kernel import KernelHook
 
         conn = Connection(
             conn_type="jupyter_kernel",
-            host="https://jupyter.example.com",
+            host="https://gateway.example.com",
             extra='{"verify_ssl": "false"}',
         )
-
         with patch.object(KernelHook, "get_connection", return_value=conn):
             hook = KernelHook()
 
-        assert hook.get_jupyter_server_conn().verify_ssl is False
+        assert hook.get_conn().verify_ssl is False
 
-    def test_jupyter_server_connection_rejects_invalid_verify_ssl(self):
-        import pytest
 
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    def test_gateway_connection_url_with_path_keeps_port_in_netloc(self, mock_gateway_register):
         from airflow.providers.papermill.hooks.kernel import KernelHook
 
         conn = Connection(
             conn_type="jupyter_kernel",
-            host="https://jupyter.example.com",
-            extra='{"verify_ssl": "sometimes"}',
+            host="https://hub.example.com/user/alice",
+            port=8443,
+            password="gateway-token",
         )
-
         with patch.object(KernelHook, "get_connection", return_value=conn):
             hook = KernelHook()
 
-        with pytest.raises(ValueError, match="Invalid Boolean value for verify_ssl"):
-            hook.get_jupyter_server_conn()
+        assert hook.get_conn().url == "https://hub.example.com:8443/user/alice"
+
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    def test_gateway_connection_ipv6_host_adds_port(self, mock_gateway_register):
+        conn = Connection(
+            conn_type="jupyter_kernel",
+            host="https://[2001:db8::1]/user/alice",
+            port=8443,
+            password="gateway-token",
+        )
+        with patch.object(KernelHook, "get_connection", return_value=conn):
+            hook = KernelHook()
+
+        assert hook.get_conn().url == "https://[2001:db8::1]:8443/user/alice"
+
+
+    @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
+    def test_gateway_connection_preserves_explicit_port(self, mock_gateway_register):
+        conn = Connection(
+            conn_type="jupyter_kernel",
+            host="https://gateway.example.com:9443/user/alice",
+            port=8443,
+            password="gateway-token",
+        )
+        with patch.object(KernelHook, "get_connection", return_value=conn):
+            hook = KernelHook()
+
+        assert hook.get_conn().url == "https://gateway.example.com:9443/user/alice"

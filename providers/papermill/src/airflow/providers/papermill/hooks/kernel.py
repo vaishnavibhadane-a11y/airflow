@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import typing
+import json
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urlsplit, urlunsplit
@@ -36,15 +37,25 @@ JUPYTER_KERNEL_CONTROL_PORT = 60319
 JUPYTER_KERNEL_HB_PORT = 60320
 REMOTE_KERNEL_ENGINE = "remote_kernel_engine"
 
+REMOTE_GATEWAY_KERNEL_ENGINE = "remote_gateway_kernel_engine"
 
 @dataclass
-class JupyterServerConnection:
-    """Connection settings for a remote Jupyter Server."""
+class GatewayKernelConnection:
+    """Configuration for a Jupyter server or kernel gateway connection."""
 
     url: str
     token: str | None = None
+    auth_scheme: str = "token"
+    auth_header_key: str = "Authorization"
     verify_ssl: bool = True
     ca_certs: str | None = None
+    client_cert: str | None = None
+    client_key: str | None = None
+    request_timeout: float | None = None
+    connect_timeout: float | None = None
+    kernel_id: str | None = None
+    headers: dict | None = None
+    kernels_endpoint: str = "/api/kernels"
 
 
 class KernelConnection:
@@ -59,18 +70,44 @@ class KernelConnection:
     session_key: str
 
 
-def _parse_bool(value: bool | str, name: str) -> bool:
+def _coerce_bool(value, *, name: str, default: bool | None = None) -> bool:
+    """Convert a connection setting to a Boolean without treating 'false' as True."""
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f"Value for {name} cannot be None")
+
     if isinstance(value, bool):
         return value
 
     if isinstance(value, str):
-        value = value.strip().lower()
-        if value in {"true", "1", "yes", "on"}:
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on", "t", "y", "enable", "enabled"}:
             return True
-        if value in {"false", "0", "no", "off"}:
+        if normalized in {"false", "0", "no", "off", "f", "n", "disable", "disabled"}:
             return False
 
+    if isinstance(value, (int, float)) and value in {0, 1, 0.0, 1.0}:
+        return bool(value)
+
     raise ValueError(f"Invalid Boolean value for {name}: {value!r}")
+
+def _coerce_float(value, *, name: str) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid number for {name}: {value!r}") from None
+
+def _coerce_headers(value) -> dict[str, str] | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError(f"'headers' must be a JSON object, got {type(value).__name__}")
+    return {str(k): str(v) for k, v in value.items()}
 
 
 class KernelHook(BaseHook):
@@ -91,9 +128,23 @@ class KernelHook(BaseHook):
     def __init__(self, kernel_conn_id: str = default_conn_name, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.kernel_conn = self.get_connection(kernel_conn_id)
-        register_remote_kernel_engine()
 
-    def get_conn(self) -> KernelConnection:
+        extra = self.kernel_conn.extra_dejson
+        host = self.kernel_conn.host or ""
+        if "use_gateway" in extra:
+            self.use_gateway = _coerce_bool(extra["use_gateway"], name="use_gateway")
+        else:
+            self.use_gateway = host.lower().startswith(("http://", "https://"))
+
+        if self.use_gateway:
+            register_remote_gateway_kernel_engine()
+        else:
+            register_remote_kernel_engine()
+
+    def get_conn(self) -> KernelConnection | GatewayKernelConnection:
+        if self.use_gateway:
+            return self._get_gateway_conn()
+
         kernel_connection = KernelConnection()
         kernel_connection.ip = cast("str", self.kernel_conn.host)
         kernel_connection.shell_port = self.kernel_conn.extra_dejson.get(
@@ -108,37 +159,52 @@ class KernelHook(BaseHook):
         kernel_connection.control_port = self.kernel_conn.extra_dejson.get(
             "control_port", JUPYTER_KERNEL_CONTROL_PORT
         )
-        kernel_connection.hb_port = self.kernel_conn.extra_dejson.get("hb_port", JUPYTER_KERNEL_HB_PORT)
+        kernel_connection.hb_port = self.kernel_conn.extra_dejson.get(
+            "hb_port", JUPYTER_KERNEL_HB_PORT
+        )
         kernel_connection.session_key = self.kernel_conn.extra_dejson.get("session_key", "")
         return kernel_connection
 
-    def get_jupyter_server_conn(self) -> JupyterServerConnection:
-        connection = self.kernel_conn
-        host = connection.host or ""
+    def _get_gateway_conn(self) -> GatewayKernelConnection:
+        extra = self.kernel_conn.extra_dejson
+        host = self.kernel_conn.host or ""
 
         if "://" not in host:
             host = f"https://{host}"
 
         parsed = urlsplit(host)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"Invalid gateway URL: {host!r}")
 
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError(f"Invalid Jupyter Server URL: {host!r}")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Put the token in the connection password or 'token' extra, not in the URL.")
+        
+        if parsed.query or parsed.fragment:
+            raise ValueError("The gateway URL must not contain a query string or fragment.")
+        
+        if parsed.port is None and self.kernel_conn.port:
+            hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            parsed = parsed._replace(netloc=f"{hostname}:{self.kernel_conn.port}")
 
-        if parsed.port is None and connection.port:
-            hostname = parsed.hostname
-            if ":" in hostname:
-                hostname = f"[{hostname}]"
+        client_cert = extra.get("client_cert")
+        client_key = extra.get("client_key")
+        if client_key and not client_cert:
+            raise ValueError("'client_key' requires 'client_cert'.")
 
-            parsed = parsed._replace(netloc=f"{hostname}:{connection.port}")
-
-        url = urlunsplit(parsed).rstrip("/")
-        extra = connection.extra_dejson
-
-        return JupyterServerConnection(
-            url=url,
-            token=connection.password or extra.get("token"),
-            verify_ssl=_parse_bool(extra.get("verify_ssl", True), "verify_ssl"),
+        return GatewayKernelConnection(
+            url=urlunsplit(parsed).rstrip("/"),
+            token=self.kernel_conn.password or extra.get("token"),
+            auth_scheme=extra.get("auth_scheme", "token"),
+            auth_header_key=extra.get("auth_header_key", "Authorization"),
+            verify_ssl=_coerce_bool(extra.get("verify_ssl"), name="verify_ssl", default=True),
             ca_certs=extra.get("ca_certs"),
+            client_cert=client_cert,
+            client_key=client_key,
+            request_timeout=_coerce_float(extra.get("request_timeout"), name="request_timeout"),
+            connect_timeout=_coerce_float(extra.get("connect_timeout"), name="connect_timeout"),
+            kernel_id=extra.get("kernel_id"),
+            headers=_coerce_headers(extra.get("headers")),
+            kernels_endpoint=extra.get("kernels_endpoint", "/api/kernels"),
         )
 
 
@@ -147,6 +213,14 @@ def register_remote_kernel_engine():
     from papermill.engines import papermill_engines
 
     papermill_engines.register(REMOTE_KERNEL_ENGINE, RemoteKernelEngine)
+
+def register_remote_gateway_kernel_engine():
+    """Register the gateway-backed Papermill engine."""
+    from papermill.engines import papermill_engines
+
+    from airflow.providers.papermill.hooks.gateway_kernel import GatewayKernelEngine
+
+    papermill_engines.register(REMOTE_GATEWAY_KERNEL_ENGINE, GatewayKernelEngine)
 
 
 class RemoteKernelManager(AsyncKernelManager):
@@ -206,7 +280,6 @@ class RemoteKernelEngine(NBClientEngine):
         km.stdin_port = kwargs["kernel_stdin_port"]
         km.control_port = kwargs["kernel_control_port"]
         km.hb_port = kwargs["kernel_hb_port"]
-        km.ip = kwargs["kernel_ip"]
         km.session_key = kwargs["kernel_session_key"]
 
         # Exclude parameters that named differently downstream
