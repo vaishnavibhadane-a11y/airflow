@@ -221,9 +221,7 @@ def test_gateway_engine_shuts_down_owned_kernel_on_execution_failure(
     manager.shutdown_kernel.assert_called_once_with(now=True)
 
 
-def test_gateway_engine_raises_when_existing_kernel_is_missing(
-    engine_mocks, monkeypatch
-):
+def test_gateway_engine_raises_when_existing_kernel_is_missing(engine_mocks, monkeypatch):
     gateway_kernel, manager, client = engine_mocks
     manager.has_kernel = False
 

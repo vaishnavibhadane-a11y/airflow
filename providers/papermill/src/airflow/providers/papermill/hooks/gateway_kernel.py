@@ -46,7 +46,7 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
 
     async def start_channels(self, shell=True, iopub=True, stdin=True, hb=True, control=True):
         gateway_client = GatewayClient.instance()
-        
+
         ws_url = url_path_join(
             gateway_client.ws_url or "",
             gateway_client.kernels_endpoint,
@@ -85,44 +85,45 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
             self.response_router.start()
         except BaseException:
             self.channel_socket.close()
-            self.channel_socket = None 
+            self.channel_socket = None
             raise
 
     def stop_channels(self):
         """Stop the channels, tolerating a partially-started state.
-           
-            Upstream asserts ``channel_socket``/``response_router`` are set, so a failure during
-            ``start_channels`` would surface as ``AssertionError`` from cleanup instead of the
-            real error.
+
+        Upstream asserts ``channel_socket``/``response_router`` are set, so a failure during
+        ``start_channels`` would surface as ``AssertionError`` from cleanup instead of the
+        real error.
         """
         if getattr(self, "_channels_stopped", True):
             return
-        
+
         self._channels_stopped = True
         if getattr(self, "channel_socket", None) is None:
             return
-        
+
         super(GatewayKernelClient, self).stop_channels()
         self.channel_socket.close()
 
         if getattr(self, "response_router", None) is not None:
             self.response_router.join()
 
+
 class PapermillGatewayKernelManager(GatewayKernelManager):
     """Gateway kernel manager that can attach to an existing kernel without shutting it down."""
- 
+
     client_class = DottedObjectName(
         "airflow.providers.papermill.hooks.gateway_kernel.PapermillGatewayKernelClient"
     )
     client_factory = Type(klass=PapermillGatewayKernelClient)
-    
- 
+
     async def shutdown_kernel(self, now=False, restart=False):
         if not self.kernel:
             return
 
         await super().shutdown_kernel(now=now, restart=restart)
         self.kernel = None
+
 
 def configure_gateway_client(
     *,
@@ -137,46 +138,48 @@ def configure_gateway_client(
     request_timeout: float | None = None,
     connect_timeout: float | None = None,
     headers: dict | None = None,
-    kernels_endpoint: str = "/api/kernels",   
+    kernels_endpoint: str = "/api/kernels",
 ) -> GatewayClient:
     """Configure the process-wide ``GatewayClient`` from the connection."""
-    
+
     GatewayClient.clear_instance()
     GatewayClient.KERNEL_LAUNCH_TIMEOUT = _DEFAULT_KERNEL_LAUNCH_TIMEOUT
     gateway_client = GatewayClient.instance()
     gateway_client.url = url
-    
+
     if url.startswith("https://"):
         gateway_client.ws_url = f"wss://{url[len('https://') :]}"
     elif url.startswith("http://"):
         gateway_client.ws_url = f"ws://{url[len('http://') :]}"
-    
+
     gateway_client.kernels_endpoint = kernels_endpoint
     if token:
         gateway_client.auth_token = token
-    
+
     gateway_client.auth_scheme = auth_scheme
     gateway_client.auth_header_key = auth_header_key
     gateway_client.validate_cert = verify_ssl
     gateway_client.ca_certs = ca_certs or None
     gateway_client.client_cert = client_cert or None
     gateway_client.client_key = client_key or None
-    
+
     if request_timeout is not None:
         gateway_client.request_timeout = float(request_timeout)
-    
+
     if connect_timeout is not None:
         gateway_client.connect_timeout = float(connect_timeout)
-    
+
     if headers:
         gateway_client.headers = json.dumps(headers or {})
-    
+
     gateway_client.init_connection_args()
     if ca_certs:
         gateway_client._connection_args["ca_certs"] = ca_certs
     return gateway_client
 
+
 _GATEWAY_ARGS = frozenset(inspect.signature(configure_gateway_client).parameters) | {"kernel_id"}
+
 
 class GatewayKernelEngine(NBClientEngine):
     """Papermill engine that runs the notebook on a kernel behind a Jupyter server or gateway."""
@@ -191,14 +194,14 @@ class GatewayKernelEngine(NBClientEngine):
         stderr_file=None,
         start_timeout=60,
         execution_timeout=None,
-        **kwargs
+        **kwargs,
     ):
         gateway_kwargs = {
             key[len("gateway_") :]: kwargs.pop(key) for key in list(kwargs) if key.startswith("gateway_")
         }
         if unknown := gateway_kwargs.keys() - _GATEWAY_ARGS:
             raise TypeError(f"Unexpected gateway arguments: {sorted(unknown)}")
-        
+
         kernel_id = gateway_kwargs.pop("kernel_id", None)
         configure_gateway_client(**gateway_kwargs)
 
@@ -222,19 +225,19 @@ class GatewayKernelEngine(NBClientEngine):
         client = None
         try:
             run_sync(km.start_kernel)(kernel_id=kernel_id, kernel_name=resolved_kernel_name)
-            
+
             if not km.has_kernel:
                 raise ValueError(
                     f"Kernel {kernel_id!r} was not found on the gateway at "
                     f"{GatewayClient.instance().url}; remove the 'kernel_id' connection extra "
                     "to start a new kernel instead."
                 )
-            
+
             client = PapermillNotebookClient(nb_man, km=km, **final_kwargs)
             return client.execute(cleanup_kc=km.owns_kernel)
         finally:
             if client is not None and client.kc is not None:
                 client.kc.stop_channels()
-            
+
             if owns_kernel and km.has_kernel:
                 run_sync(km.shutdown_kernel)(now=True)

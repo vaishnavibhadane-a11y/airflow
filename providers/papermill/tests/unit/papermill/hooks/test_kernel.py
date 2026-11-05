@@ -64,9 +64,7 @@ class TestKernelHook:
 
     @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
     @patch("airflow.providers.papermill.hooks.kernel.register_remote_kernel_engine")
-    def test_zmq_connection_does_not_register_gateway_engine(
-        self, mock_zmq_register, mock_gateway_register
-    ):
+    def test_zmq_connection_does_not_register_gateway_engine(self, mock_zmq_register, mock_gateway_register):
         from airflow.providers.papermill.hooks.kernel import KernelConnection, KernelHook
 
         conn = Connection(conn_type="jupyter_kernel", host="remote_host")
@@ -96,7 +94,6 @@ class TestKernelHook:
         assert gateway_conn.verify_ssl is True
         mock_gateway_register.assert_called_once()
 
-
     @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
     def test_string_verify_ssl_false_is_coerced_to_bool(self, mock_gateway_register):
         from airflow.providers.papermill.hooks.kernel import KernelHook
@@ -110,7 +107,6 @@ class TestKernelHook:
             hook = KernelHook()
 
         assert hook.get_conn().verify_ssl is False
-
 
     @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
     def test_gateway_connection_url_with_path_keeps_port_in_netloc(self, mock_gateway_register):
@@ -139,7 +135,6 @@ class TestKernelHook:
             hook = KernelHook()
 
         assert hook.get_conn().url == "https://[2001:db8::1]:8443/user/alice"
-
 
     @patch("airflow.providers.papermill.hooks.kernel.register_remote_gateway_kernel_engine")
     def test_gateway_connection_preserves_explicit_port(self, mock_gateway_register):

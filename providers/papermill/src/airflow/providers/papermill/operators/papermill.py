@@ -154,7 +154,6 @@ class PapermillOperator(BaseOperator):
         else:
             engine_name = None
 
-
         pm.execute_notebook(
             self.input_nb.url,
             self.output_nb.url,

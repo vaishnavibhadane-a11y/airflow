@@ -39,6 +39,7 @@ REMOTE_KERNEL_ENGINE = "remote_kernel_engine"
 
 REMOTE_GATEWAY_KERNEL_ENGINE = "remote_gateway_kernel_engine"
 
+
 @dataclass
 class GatewayKernelConnection:
     """Configuration for a Jupyter server or kernel gateway connection."""
@@ -92,6 +93,7 @@ def _coerce_bool(value, *, name: str, default: bool | None = None) -> bool:
 
     raise ValueError(f"Invalid Boolean value for {name}: {value!r}")
 
+
 def _coerce_float(value, *, name: str) -> float | None:
     if value is None or value == "":
         return None
@@ -99,6 +101,7 @@ def _coerce_float(value, *, name: str) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         raise ValueError(f"Invalid number for {name}: {value!r}") from None
+
 
 def _coerce_headers(value) -> dict[str, str] | None:
     if value is None or value == "":
@@ -159,9 +162,7 @@ class KernelHook(BaseHook):
         kernel_connection.control_port = self.kernel_conn.extra_dejson.get(
             "control_port", JUPYTER_KERNEL_CONTROL_PORT
         )
-        kernel_connection.hb_port = self.kernel_conn.extra_dejson.get(
-            "hb_port", JUPYTER_KERNEL_HB_PORT
-        )
+        kernel_connection.hb_port = self.kernel_conn.extra_dejson.get("hb_port", JUPYTER_KERNEL_HB_PORT)
         kernel_connection.session_key = self.kernel_conn.extra_dejson.get("session_key", "")
         return kernel_connection
 
@@ -178,10 +179,10 @@ class KernelHook(BaseHook):
 
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("Put the token in the connection password or 'token' extra, not in the URL.")
-        
+
         if parsed.query or parsed.fragment:
             raise ValueError("The gateway URL must not contain a query string or fragment.")
-        
+
         if parsed.port is None and self.kernel_conn.port:
             hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
             parsed = parsed._replace(netloc=f"{hostname}:{self.kernel_conn.port}")
@@ -213,6 +214,7 @@ def register_remote_kernel_engine():
     from papermill.engines import papermill_engines
 
     papermill_engines.register(REMOTE_KERNEL_ENGINE, RemoteKernelEngine)
+
 
 def register_remote_gateway_kernel_engine():
     """Register the gateway-backed Papermill engine."""
