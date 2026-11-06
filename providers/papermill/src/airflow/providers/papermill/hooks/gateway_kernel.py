@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import inspect
 import json
-import typing
 import ssl
+import typing
 from threading import Thread
 
 import websocket
@@ -32,7 +32,6 @@ from papermill.engines import NBClientEngine
 from papermill.utils import merge_kwargs, remove_args
 from tornado.escape import url_escape
 from traitlets import DottedObjectName, Type
-
 
 _DEFAULT_KERNEL_LAUNCH_TIMEOUT = GatewayClient.KERNEL_LAUNCH_TIMEOUT
 
@@ -88,13 +87,14 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
             raise
 
     def stop_channels(self):
-        """Stop the channels, tolerating a partially-started state.
+        """
+        Stop the channels, tolerating a partially-started state.
 
         Upstream asserts ``channel_socket``/``response_router`` are set, so a failure during
         ``start_channels`` would surface as ``AssertionError`` from cleanup instead of the
         real error.
         """
-        if self._channels_stopped: 
+        if self._channels_stopped:
             return
 
         self._channels_stopped = True
@@ -140,7 +140,6 @@ def configure_gateway_client(
     kernels_endpoint: str = "/api/kernels",
 ) -> GatewayClient:
     """Configure the process-wide ``GatewayClient`` from the connection."""
-
     GatewayClient.clear_instance()
     GatewayClient.KERNEL_LAUNCH_TIMEOUT = _DEFAULT_KERNEL_LAUNCH_TIMEOUT
     gateway_client = GatewayClient.instance()

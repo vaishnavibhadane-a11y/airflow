@@ -16,8 +16,8 @@
 # under the License.
 from __future__ import annotations
 
-import typing
 import json
+import typing
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urlsplit, urlunsplit
