@@ -31,7 +31,7 @@ from papermill.clientwrap import PapermillNotebookClient
 from papermill.engines import NBClientEngine
 from papermill.utils import merge_kwargs, remove_args
 from tornado.escape import url_escape
-from traitlets import Bool, DottedObjectName, Type
+from traitlets import DottedObjectName, Type
 
 
 _DEFAULT_KERNEL_LAUNCH_TIMEOUT = GatewayClient.KERNEL_LAUNCH_TIMEOUT
@@ -45,29 +45,28 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
     """
 
     async def start_channels(self, shell=True, iopub=True, stdin=True, hb=True, control=True):
-        gateway_client = GatewayClient.instance()
 
         ws_url = url_path_join(
-            gateway_client.ws_url or "",
-            gateway_client.kernels_endpoint,
+            GatewayClient.instance().ws_url or "",
+            GatewayClient.instance().kernels_endpoint,
             url_escape(typing.cast("str", self.kernel_id)),
             "channels",
         )
         ssl_options: dict[str, typing.Any] = {
-            "ca_certs": gateway_client.ca_certs,
-            "certfile": gateway_client.client_cert,
-            "keyfile": gateway_client.client_key,
+            "ca_certs": GatewayClient.instance().ca_certs,
+            "certfile": GatewayClient.instance().client_cert,
+            "keyfile": GatewayClient.instance().client_key,
         }
 
-        if not gateway_client.validate_cert:
+        if not GatewayClient.instance().validate_cert:
             ssl_options.update(cert_reqs=ssl.CERT_NONE, check_hostname=False)
 
-        headers = gateway_client.load_connection_args().get("headers") or {}
+        headers = GatewayClient.instance().load_connection_args().get("headers") or {}
 
         self._channels_stopped = False
         self.channel_socket = websocket.create_connection(
             ws_url,
-            timeout=gateway_client.KERNEL_LAUNCH_TIMEOUT,
+            timeout=GatewayClient.instance().KERNEL_LAUNCH_TIMEOUT,
             enable_multithread=True,
             sslopt=ssl_options,
             header=headers,
@@ -95,17 +94,17 @@ class PapermillGatewayKernelClient(GatewayKernelClient):
         ``start_channels`` would surface as ``AssertionError`` from cleanup instead of the
         real error.
         """
-        if getattr(self, "_channels_stopped", True):
+        if self._channels_stopped: 
             return
 
         self._channels_stopped = True
-        if getattr(self, "channel_socket", None) is None:
+        if self.channel_socket is None:
             return
 
         super(GatewayKernelClient, self).stop_channels()
         self.channel_socket.close()
 
-        if getattr(self, "response_router", None) is not None:
+        if self.response_router is not None:
             self.response_router.join()
 
 
@@ -118,7 +117,7 @@ class PapermillGatewayKernelManager(GatewayKernelManager):
     client_factory = Type(klass=PapermillGatewayKernelClient)
 
     async def shutdown_kernel(self, now=False, restart=False):
-        if not self.kernel:
+        if not self.owns_kernel:
             return
 
         await super().shutdown_kernel(now=now, restart=restart)
@@ -154,7 +153,7 @@ def configure_gateway_client(
 
     gateway_client.kernels_endpoint = kernels_endpoint
     if token:
-        gateway_client.auth_token = token
+        gateway_client.auth_token = token or ""
 
     gateway_client.auth_scheme = auth_scheme
     gateway_client.auth_header_key = auth_header_key
