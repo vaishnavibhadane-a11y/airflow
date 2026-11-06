@@ -4697,3 +4697,40 @@ class TestLengthPrefixedFrameReader:
                 break
 
         assert received == [_RequestFrame(id=42, body={"key": "foo"})]
+
+
+class TestConfigureLogging:
+    """Tests for _configure_logging with structured and plaintext task logs."""
+
+    @pytest.mark.parametrize(
+        ("structured_task_logs", "expected_binary", "expected_logger_type"),
+        [
+            (True, True, structlog.BytesLogger),
+            (False, False, structlog.WriteLogger),
+        ],
+    )
+    def test_configure_logging_structured_toggle(
+        self, tmp_path, mocker, structured_task_logs, expected_binary, expected_logger_type
+    ):
+        from airflow.sdk.execution_time.supervisor import _configure_logging
+
+        mock_client = mocker.Mock()
+        mocker.patch("airflow.sdk.execution_time.supervisor._remote_logging_conn")
+        mocker.patch(
+            "airflow.sdk.execution_time.supervisor.conf.getboolean",
+            return_value=structured_task_logs,
+        )
+
+        log_path = str(tmp_path / f"task_{structured_task_logs}.log")
+        logger, fd = _configure_logging(log_path, mock_client)
+
+        try:
+            if expected_binary:
+                assert "b" in fd.mode
+            else:
+                assert "b" not in fd.mode
+
+            raw_logger = getattr(logger, "_logger")
+            assert isinstance(raw_logger, expected_logger_type)
+        finally:
+            fd.close()
