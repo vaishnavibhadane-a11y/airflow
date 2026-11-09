@@ -35,7 +35,9 @@ from moto import mock_aws
 from pydantic import TypeAdapter
 from watchtower import CloudWatchLogHandler
 
-from airflow.models import DAG, DagRun, TaskInstance
+from airflow.jobs.triggerer_job_runner import TriggererJobRunner
+from airflow.models import DAG, DagRun, Job, TaskInstance
+from airflow.models.trigger import Trigger
 from airflow.providers.amazon.aws.hooks.logs import AwsLogsHook
 from airflow.providers.amazon.aws.log.cloudwatch_task_handler import (
     CloudWatchRemoteLogIO,
@@ -404,6 +406,89 @@ class TestCloudwatchTaskHandler:
                 ]
             ]
 
+    def test_read_includes_triggerer_logs_after_task_completion(self, monkeypatch):
+        current_time = int(time.time()) * 1000
+
+        # Create the normal task log stream.
+        generate_log_events(
+            self.conn,
+            self.remote_log_group,
+            self.remote_log_stream,
+            [{"timestamp": current_time - 2000, "message": "Normal task log"}],
+        )
+
+        # Create a separate Triggerer log stream.
+        triggerer_job_id = 123
+        trigger_log_stream = self.cloudwatch_task_handler.add_triggerer_suffix(
+            self.remote_log_stream, triggerer_job_id
+        )
+        self.conn.create_log_stream(
+            logGroupName=self.remote_log_group,
+            logStreamName=trigger_log_stream,
+        )
+        self.conn.put_log_events(
+            logGroupName=self.remote_log_group,
+            logStreamName=trigger_log_stream,
+            logEvents=[{"timestamp": current_time - 1000, "message": "Triggerer log"}],
+        )
+
+        # Attach the Triggerer job to the task instance.
+        trigger = Trigger("", {})
+        job = Job(TriggererJobRunner.job_type)
+        job.id = triggerer_job_id
+        trigger.triggerer_job = job
+        self.ti.trigger = trigger
+
+        # Simulate a completed task.
+        self.ti.state = State.SUCCESS
+
+        monkeypatch.setattr(
+            self.cloudwatch_task_handler,
+            "_read_from_logs_server",
+            lambda ti, worker_log_rel_path: ([], []),
+        )
+
+        logs, _ = self.cloudwatch_task_handler.read(self.ti)
+
+        from airflow.utils.log.file_task_handler import StructuredLogMessage
+
+        results = TypeAdapter(list[StructuredLogMessage]).dump_python(list(logs))
+        events = [entry["event"] for entry in results]
+
+        assert any("Normal task log" in event for event in events)
+        assert any("Triggerer log" in event for event in events)
+    def test_get_trigger_stream_names_pagination(self, monkeypatch):
+        stream_prefix = f"{self.remote_log_stream}.trigger."
+        first_stream = f"{stream_prefix}123.log"
+        second_stream = f"{stream_prefix}456.log"
+
+        responses = [
+            {
+                "logStreams": [{"logStreamName": first_stream}],
+                "nextToken": "next-page-token",
+            },
+            {
+                "logStreams": [{"logStreamName": second_stream}],
+            },
+        ]
+        calls = []
+
+        def mock_describe_log_streams(**kwargs):
+            calls.append(kwargs)
+            return responses[len(calls) - 1]
+
+        monkeypatch.setattr(
+            self.cloudwatch_task_handler.io.hook,
+            "describe_log_streams",
+            mock_describe_log_streams,
+        )
+
+        result = self.cloudwatch_task_handler.io.get_trigger_stream_names(self.remote_log_stream)
+
+        assert result == [first_stream, second_stream]
+        assert len(calls) == 2
+        assert calls[0]["next_token"] is None
+        assert calls[1]["next_token"] == "next-page-token"
     @pytest.mark.parametrize(
         ("end_date", "expected_end_time"),
         [
