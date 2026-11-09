@@ -1238,19 +1238,23 @@ class TestNonStringRedactionForSensitiveKeys:
     def test_scalar_redacted_for_sensitive_key(self, masker, value):
         """Values of any type are masked once the key name is sensitive."""
         assert masker.redact(value, "test-password-a") == "***"
+
     def test_non_sensitive_key_leaves_scalars_alone(self, masker):
         """The fix must not start masking values under harmless key names."""
         assert masker.redact(1234, "some-count") == 1234
         assert masker.redact(True, "some-flag") is True
         assert masker.redact(None, "some-optional") is None
+
     def test_nested_non_string_values_are_redacted(self, masker):
         """Containers under a sensitive key are walked and every leaf replaced."""
         result = masker.redact({"pin": 1234, "nested": {"attempts": 3, "ok": False}}, "my_token")
         assert result == {"pin": "***", "nested": {"attempts": "***", "ok": "***"}}
+
     def test_non_string_under_nested_sensitive_key(self, masker):
         """A sensitive key nested inside a non-sensitive structure is still caught."""
         result = masker.redact({"conn": {"password": 12345, "port": 5432}})
         assert result == {"conn": {"password": "***", "port": 5432}}
+
     def test_merge_restores_original_non_string_value(self, masker):
         """
         Redacting non-strings must not break the merge() round trip.
@@ -1262,9 +1266,28 @@ class TestNonStringRedactionForSensitiveKeys:
         redacted = masker.redact(original, "test-password-b")
         assert redacted == "***"
         assert masker.merge(redacted, original, "test-password-b") == original
+        
     def test_merge_keeps_edited_non_string_value(self, masker):
         """A genuinely updated value still wins over the original."""
         assert masker.merge(5678, 1234, "test-password-b") == 5678
+
+    def test_modified_redact_all_masks_all_leaf_scalars(self, masker):
+        """Directly verify _redact_all masks all scalar leaves while preserving structures."""
+        raw_payload = {
+            "pin": 9876,
+            "temperature": 98.6,
+            "is_admin": False,
+            "backup_code": None,
+            "meta": [101, 202, True],
+        }
+        result = masker._redact_all(raw_payload, depth=0)
+        assert result == {
+            "pin": "***",
+            "temperature": "***",
+            "is_admin": "***",
+            "backup_code": "***",
+            "meta": ["***", "***", "***"],
+        }
 
 class TestMixedDataScenarios:
     def test_mixed_structured_unstructured_data(self):
@@ -1664,26 +1687,3 @@ class TestKubernetesImportAvoidance:
         # Should be redacted since "password" is a sensitive field name
         assert redacted["value"] == "***"
         assert redacted["name"] == "password"
-
-def test_modified_redact_all_masks_all_leaf_scalars():
-    masker = SecretsMasker()
-    configure_secrets_masker_for_test(masker)
-
-    raw_payload = {
-        "pin": 9876,
-        "temperature": 98.6,
-        "is_admin": False,
-        "backup_code": None,
-        "meta": [101, 202, True],
-    }
-
-    result = masker._redact_all(raw_payload, depth=0)
-
-    assert result == {
-        "pin": "***",
-        "temperature": "***",
-        "is_admin": "***",
-        "backup_code": "***",
-        "meta": ["***", "***", "***"],
-    }
-    
