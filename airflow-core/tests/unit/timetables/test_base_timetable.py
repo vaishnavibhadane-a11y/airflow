@@ -176,3 +176,13 @@ def test_compute_rollup_fingerprint_key_format(asset_or_ref, expected_key):
     )
     fp = compute_rollup_fingerprint(tt)
     assert expected_key in fp
+
+
+def test_suggest_partition_key_unsupported():
+    """Unsupported timetables should not suggest a partition key."""
+    import pendulum
+    from airflow.timetables.simple import NullTimetable
+
+    timetable = NullTimetable()
+    now = pendulum.datetime(2026, 11, 10, 10, 0, tz="UTC")
+    assert timetable.suggest_partition_key(now) is None

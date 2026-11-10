@@ -1149,3 +1149,19 @@ def test_iter_partition_dagrun_infos_dst_america_new_york_spring_forward() -> No
     # run_after == partition_date for both ticks.
     for info in infos:
         assert info.run_after == info.partition_date
+
+
+def test_suggest_partition_key_daily_cron():
+    """A daily cron timetable should suggest the most recent partition."""
+    import pendulum
+    from airflow.timetables.trigger import CronPartitionTimetable
+
+    timetable = CronPartitionTimetable(
+        "0 0 * * *",
+        timezone="UTC",
+    )
+    now = pendulum.datetime(2026, 11, 10, 10, 30, tz="UTC")
+
+    expected = "2026-11-10T00:00:00"
+    assert timetable.suggest_partition_key(now) == expected
+

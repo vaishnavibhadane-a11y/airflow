@@ -64,3 +64,14 @@ class BaseTimetable:
 
         :raises: :class:`~airflow.sdk.exceptions.AirflowTimetableInvalid` on validation failure.
         """
+
+    def suggest_partition_key(self, now: DateTime) -> str | None:
+        """Suggest a partition key for a manually triggered Dag."""
+        if not self.partitioned or self.partitioned_at_runtime:
+            return None
+        return self._compute_current_partition_key(now)
+
+    def _compute_current_partition_key(self, now: DateTime) -> str | None:
+        """Return no suggestion unless implemented by the timetable."""
+        return None
+

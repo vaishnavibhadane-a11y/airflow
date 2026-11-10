@@ -519,6 +519,11 @@ class Timetable(Protocol):
             partition_key=dag_run.partition_key,
         )
 
+    def suggest_partition_key(self, now: DateTime) -> str | None:
+        """Suggest a partition key for a manually triggered Dag."""
+        if not self.partitioned or self.partitioned_at_runtime:
+            return None
+        return self._compute_current_partition_key(now)
 
 def compute_rollup_fingerprint(timetable: Timetable) -> dict:
     """
@@ -565,3 +570,14 @@ def compute_rollup_fingerprint(timetable: Timetable) -> dict:
             entries[key] = encode_partition_mapper(mapper)
 
     return dict(sorted(entries.items()))
+
+
+def suggest_partition_key(self, now: DateTime) -> str | None:
+    if not self.partitioned or self.partitioned_at_runtime:
+        return None
+    return self._compute_current_partition_key(now)
+
+def _compute_current_partition_key(self, now: DateTime) -> str | None:
+    """Return the current partition key if supported."""
+    return None
+
