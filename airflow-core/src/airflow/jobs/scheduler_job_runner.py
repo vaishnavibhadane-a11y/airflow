@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from sqlalchemy import (
-    CTE,
+    Subquery,
     Text,
     and_,
     case,
@@ -2884,7 +2884,20 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 default=None,
             )
             for task_instance in unfinished_task_instances:
-                task_instance.state = TaskInstanceState.SKIPPED
+                # Check if call_on_kill_on_dagrun_timeout is enabled on DAG or Task
+                task_obj = dag.get_task(task_instance.task_id) if dag.has_task(task_instance.task_id) else None
+                should_call_on_kill = getattr(
+                    dag, "call_on_kill_on_dagrun_timeout", True
+                ) or getattr(task_obj, "call_on_kill_on_dagrun_timeout", False)
+
+                if should_call_on_kill and task_instance.state == TaskInstanceState.RUNNING:
+                    task_instance.state = TaskInstanceState.FAILED
+                    # Dispatch termination request to the excutor to trigger local on_kill() on worker
+                    if hasattr(self.job, "executor") and self.job.executor:
+                        self.job.executor.terminate(task_instance)
+                else:
+                    task_instance.state = TaskInstanceState.SKIPPED
+
                 session.merge(task_instance)
             session.flush()
             self.log.info("Run %s of %s has timed-out", dag_run.run_id, dag_run.dag_id)
@@ -3739,15 +3752,15 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             .group_by(AssetModel.id)
         )
 
-        orphan_query = asset_reference_query.having(orphaned).cte()
-        activate_query = asset_reference_query.having(~orphaned).cte()
+        orphan_query = asset_reference_query.having(orphaned).subquery()
+        activate_query = asset_reference_query.having(~orphaned).subquery()
 
         self._orphan_unreferenced_assets(orphan_query, session=session)
         self._activate_referenced_assets(activate_query, session=session)
         self._cleanup_orphaned_asset_state_store(session=session)
 
     @staticmethod
-    def _orphan_unreferenced_assets(assets_query: CTE, *, session: Session) -> None:
+    def _orphan_unreferenced_assets(assets_query: Subquery, *, session: Session) -> None:
         deleted_orphaned_assets = session.execute(
             delete(AssetActive).where(
                 exists().where(
@@ -3759,7 +3772,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         stats.gauge("asset.orphaned", max(getattr(deleted_orphaned_assets, "rowcount", 0), 0))
 
     @staticmethod
-    def _activate_referenced_assets(assets_query: CTE, *, session: Session) -> None:
+    def _activate_referenced_assets(assets_query: Subquery, *, session: Session) -> None:
         active_assets_query = select(AssetActive.name, AssetActive.uri).join(
             assets_query,
             and_(AssetActive.name == assets_query.c.name, AssetActive.uri == assets_query.c.uri),
