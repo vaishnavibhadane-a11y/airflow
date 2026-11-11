@@ -21,7 +21,6 @@ import re
 import shutil
 from unittest import mock
 
-
 import pytest
 
 from airflow.cli import cli_parser
@@ -239,6 +238,81 @@ class TestCliConfigList:
         lines = output.splitlines()
         bad_lines = [l for l in lines if l and not (not l.strip() or l.startswith(("#", "[")))]  # noqa: E741
         assert bad_lines == []
+
+    # ----------------------------------------------------------------------------------
+    # STEP 1: Set up the test configuration using the @conf_vars decorator
+    # ----------------------------------------------------------------------------------
+    # Injects mock configuration values into Airflow's config for the duration of the test:
+    # - Global secrets backend secret ID: "global-secret-vault"
+    # - Global worker backend secret ID: "global-secret-worker"
+    # - Team-scoped secrets backend secret ID: "team-secret-vault"
+    # - Team-scoped worker backend secret ID: "team-secret-worker"
+    # - Enables the multi-team feature ('core.multi_team' = 'True')
+    @conf_vars(
+        {
+            ("secrets", "backend_kwarg__secret_id"): "global-secret-vault",
+            ("workers", "secrets_backend_kwarg__secret_id"): "global-secret-worker",
+            ("team_a=secrets", "backend_kwarg__secret_id"): "team-secret-vault",
+            ("team_a=workers", "secrets_backend_kwarg__secret_id"): "team-secret-worker",
+            ("core", "multi_team"): "True",
+        }
+    )
+    def test_cli_show_config_hides_per_key_secrets_backend_kwargs(self, capsys):
+        # ----------------------------------------------------------------------------------
+        # STEP 2: Define the target sensitive strings that must NEVER leak
+        # ----------------------------------------------------------------------------------
+        # Collect all raw secrets set in Step 1 to assert their absence from the final output.
+        sensitive_values = [
+            "global-secret-vault",
+            "global-secret-worker",
+            "team-secret-vault",
+            "team-secret-worker",
+        ]
+
+        # ----------------------------------------------------------------------------------
+        # STEP 3: Execute the CLI command with sensitive value hiding enabled
+        # ----------------------------------------------------------------------------------
+        # Simulates running the terminal command:
+        #   airflow config list --color off --show-values --hide-sensitive
+        # This runs the logic that prints the parsed configuration to standard output (stdout).
+        config_command.show_config(
+            self.parser.parse_args(
+                [
+                    "config",
+                    "list",
+                    "--color",
+                    "off",
+                    "--show-values",
+                    "--hide-sensitive",
+                ]
+            )
+        )
+
+        # ----------------------------------------------------------------------------------
+        # STEP 4: Capture standard output using pytest's capsys fixture
+        # ----------------------------------------------------------------------------------
+        # Reads whatever was printed to stdout by `show_config(...)`.
+        output = capsys.readouterr().out
+
+        # ----------------------------------------------------------------------------------
+        # STEP 5: Verify that none of the raw secrets were printed
+        # ----------------------------------------------------------------------------------
+        # Loops through all sensitive strings and verifies that none of them appear in stdout.
+        for secret in sensitive_values:
+            assert secret not in output
+
+        # ----------------------------------------------------------------------------------
+        # STEP 6: Verify that sections and keys are present, but masked
+        # ----------------------------------------------------------------------------------
+        # Confirms that the section headers were rendered:
+        assert "[secrets]" in output
+        assert "[workers]" in output
+        assert "[team_a=secrets]" in output
+        assert "[team_a=workers]" in output
+
+        # Confirms that the sensitive keys were masked with '< hidden >' instead of real values:
+        assert "backend_kwarg__secret_id = < hidden >" in output
+        assert "secrets_backend_kwarg__secret_id = < hidden >" in output
 
 
 class TestCliConfigGetValue:
@@ -731,4 +805,3 @@ class TestCliConfigUpdate:
 
         assert "sql_alchemy_conn = ***" in output
         assert "fernet_key = ***" in output
-

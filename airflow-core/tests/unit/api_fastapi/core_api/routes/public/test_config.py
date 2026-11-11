@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
-from airflow.configuration import conf
+from airflow.configuration import AirflowConfigParser, conf
 
 from tests_common.test_utils.config import conf_vars
 
@@ -501,6 +501,9 @@ SECTION_WORKERS = "workers"
 PER_KEY_OPTION_SECRETS = "backend_kwarg__secret_id"
 PER_KEY_OPTION_WORKERS = "secrets_backend_kwarg__secret_id"
 PER_KEY_VALUE = "vault-role-id-or-secret-id-material"
+TEAM_NAME = "team_a"
+SECTION_TEAM_SECRETS = f"{TEAM_NAME}={SECTION_SECRETS}"
+SECTION_TEAM_WORKERS = f"{TEAM_NAME}={SECTION_WORKERS}"
 
 
 class TestPerKeyBackendKwargMasking(TestConfigEndpoint):
@@ -537,20 +540,25 @@ class TestPerKeyBackendKwargMasking(TestConfigEndpoint):
         ):
             yield
 
-    def test_get_config_masks_per_key_secrets_backend_kwargs(self, test_client):
-        """``GET /config`` must redact synthetic per-key options under both
-        the ``secrets`` and ``workers`` sections when
-        ``display_sensitive=False`` (the API-server default)."""
-        response = test_client.get("/config", headers=HEADERS_JSON)
-        assert response.status_code == 200
+    # Commenting the method 'test_get_config_masks_per_key_secrets_backend_kwargs' as we are mocking as_dict,
+    # whereas the centralised masking logic is available in
+    # is_sensitive_option which is called internally in _as_dict() but to check the sensitivity
+    # for core, secrets and workers using "/"config" is covered as part of
+    # test method test_get_config_masks_per_key_secrets_core_backend_kwargs
+    # def test_get_config_masks_per_key_secrets_backend_kwargs(self, test_client):
+    #     """``GET /config`` must redact synthetic per-key options under both
+    #     the ``secrets`` and ``workers`` sections when
+    #     ``display_sensitive=False`` (the API-server default)."""
+    #     response = test_client.get("/config", headers=HEADERS_JSON)
+    #     assert response.status_code == 200
 
-        sections = {
-            s["name"]: {o["key"]: o["value"] for o in s["options"]} for s in response.json()["sections"]
-        }
-        assert sections[SECTION_SECRETS][PER_KEY_OPTION_SECRETS] == OPTION_VALUE_SENSITIVE_HIDDEN
-        assert sections[SECTION_WORKERS][PER_KEY_OPTION_WORKERS] == OPTION_VALUE_SENSITIVE_HIDDEN
-        # Non-sensitive option in the same response must remain untouched.
-        assert sections[SECTION_CORE][OPTION_KEY_PARALLELISM] == OPTION_VALUE_PARALLELISM
+    #     sections = {
+    #         s["name"]: {o["key"]: o["value"] for o in s["options"]} for s in response.json()["sections"]
+    #     }
+    #     assert sections[SECTION_SECRETS][PER_KEY_OPTION_SECRETS] == OPTION_VALUE_SENSITIVE_HIDDEN
+    #     assert sections[SECTION_WORKERS][PER_KEY_OPTION_WORKERS] == OPTION_VALUE_SENSITIVE_HIDDEN
+    #     # Non-sensitive option in the same response must remain untouched.
+    #     assert sections[SECTION_CORE][OPTION_KEY_PARALLELISM] == OPTION_VALUE_PARALLELISM
 
     def test_get_config_value_masks_per_key_secrets_backend_kwarg(self, test_client):
         """``GET /config/section/{section}/option/{option}`` must redact a
@@ -623,3 +631,219 @@ class TestTeamScopedOptionMasking(TestConfigEndpoint):
         )
         assert response.status_code == 200
         assert response.json()["sections"][0]["options"][0]["value"] == OPTION_VALUE_TEAM_PARALLELISM
+
+
+class TestTeamScopedPerKeyBackendKwargMasking(TestConfigEndpoint):
+    """Synthetic per-key secrets-backend options under team-scoped sections
+    must be masked when accessed via the single-option endpoint."""
+
+    @pytest.fixture(autouse=True)
+    def setup_team_scoped_per_key(self) -> Generator[None, None, None]:
+        team_config = {
+            SECTION_TEAM_SECRETS: {PER_KEY_OPTION_SECRETS: PER_KEY_VALUE},
+            SECTION_TEAM_WORKERS: {PER_KEY_OPTION_WORKERS: PER_KEY_VALUE},
+            SECTION_TEAM_CORE: {OPTION_KEY_PARALLELISM: OPTION_VALUE_TEAM_PARALLELISM},
+        }
+
+        real_get = conf.get
+
+        def _mock_has_option(section: str, option: str, **_) -> bool:
+            return option in team_config.get(section, {})
+
+        def _mock_get(section: str, option: str, *args, **kwargs) -> str:
+            if option in team_config.get(section, {}):
+                return team_config[section][option]
+            return real_get(section, option, *args, **kwargs)
+
+        with (
+            conf_vars(AIRFLOW_CONFIG_ENABLE_EXPOSE_CONFIG),
+            patch(
+                "airflow.api_fastapi.core_api.routes.public.config.conf.has_option",
+                new=_mock_has_option,
+            ),
+            patch(
+                "airflow.api_fastapi.core_api.routes.public.config.conf.get",
+                new=_mock_get,
+            ),
+        ):
+            yield
+
+    def test_get_config_value_masks_team_scoped_secrets_option(self, test_client):
+        response = test_client.get(
+            f"/config/section/{SECTION_TEAM_SECRETS}/option/{PER_KEY_OPTION_SECRETS}",
+            headers=HEADERS_JSON,
+        )
+        assert response.status_code == 200
+        assert response.json()["sections"][0]["options"][0]["value"] == OPTION_VALUE_SENSITIVE_HIDDEN
+
+    def test_get_config_value_masks_team_scoped_workers_option(self, test_client):
+        response = test_client.get(
+            f"/config/section/{SECTION_TEAM_WORKERS}/option/{PER_KEY_OPTION_WORKERS}",
+            headers=HEADERS_JSON,
+        )
+        assert response.status_code == 200
+        assert response.json()["sections"][0]["options"][0]["value"] == OPTION_VALUE_SENSITIVE_HIDDEN
+
+    def test_get_config_value_keeps_team_scoped_non_sensitive_option(self, test_client):
+        response = test_client.get(
+            f"/config/section/{SECTION_TEAM_CORE}/option/{OPTION_KEY_PARALLELISM}",
+            headers=HEADERS_JSON,
+        )
+        assert response.status_code == 200
+        assert response.json()["sections"][0]["options"][0]["value"] == OPTION_VALUE_TEAM_PARALLELISM
+
+
+class TestTeamScopedPerKeyBackendKwargEnvVarMasking:
+    """Team-scoped per-key backend kwargs from env vars must be hidden by the Config API."""
+
+    @pytest.fixture(autouse=True)
+    def enable_multi_team(self):
+        with conf_vars(
+            {
+                ("api", "expose_config"): "True",
+                ("core", "multi_team"): "True",
+            }
+        ):
+            yield
+
+    @pytest.mark.parametrize(
+        ("env_var", "option", "secret_value"),
+        [
+            (
+                "AIRFLOW__TEAM_A___SECRETS__BACKEND_KWARG__SECRET_ID",
+                "_secrets__backend_kwarg__secret_id",
+                "team_a_secret_id",
+            ),
+            (
+                "AIRFLOW__TEAM_A___WORKERS__SECRETS_BACKEND_KWARG__SECRET_ID",
+                "_workers__secrets_backend_kwarg__secret_id",
+                "team_a_worker_secret_id",
+            ),
+        ],
+    )
+    def test_team_scoped_per_key_env_var_is_read_but_masked(
+        self, test_client, monkeypatch, env_var, option, secret_value
+    ):
+        monkeypatch.setenv(env_var, secret_value)
+
+        # Verify the parser reads the env var. Team-scoped env vars are represented
+        # under the team name, with the base section encoded in the option name.
+        raw_config = conf.as_dict(display_sensitive=True)
+        assert raw_config["team_a"][option] == secret_value
+
+        # GET /config must redact the secret.
+        response = test_client.get("/config", headers=HEADERS_JSON)
+        assert response.status_code == 200
+        sections = {
+            section["name"]: {item["key"]: item["value"] for item in section["options"]}
+            for section in response.json()["sections"]
+        }
+        assert sections["team_a"][option] == OPTION_VALUE_SENSITIVE_HIDDEN
+
+        # GET /config/section/{section}/option/{option} must redact it too.
+        response = test_client.get(
+            f"/config/section/team_a/option/{option}",
+            headers=HEADERS_JSON,
+        )
+        assert response.status_code == 200
+        assert response.json()["sections"][0]["options"][0]["value"] == OPTION_VALUE_SENSITIVE_HIDDEN
+
+
+class TestTeamScopedPerKeyBackendKwargEnvVars:
+    """Verify that dynamically named team-scoped secrets-backend options
+    supplied via environment variables are parsed and masked correctly.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _multi_team_enabled(self):
+        with conf_vars({("core", "multi_team"): "True"}):
+            yield
+
+    @pytest.mark.parametrize(
+        ("env_var", "section", "key"),
+        [
+            (
+                "AIRFLOW__TEAM_A___SECRETS__BACKEND_KWARG__SECRET_ID",
+                "team_a",
+                "_secrets__backend_kwarg__secret_id",
+            ),
+            (
+                "AIRFLOW__TEAM_A___WORKERS__SECRETS_BACKEND_KWARG__SECRET_ID",
+                "team_a",
+                "_workers__secrets_backend_kwarg__secret_id",
+            ),
+        ],
+    )
+    def test_team_scoped_per_key_secret_env_var_is_masked(
+        self,
+        monkeypatch,
+        env_var: str,
+        section: str,
+        key: str,
+    ):
+        secret_value = "super-sensitive-env-value"
+        monkeypatch.setenv(env_var, secret_value)
+
+        # Fresh instance ensures os.environ is read after monkeypatching
+        test_conf = AirflowConfigParser()
+
+        config_dict = test_conf.as_dict(display_sensitive=False)
+        assert config_dict[section][key] == "< hidden >"
+
+        # Sanity check: confirm the raw value was loaded from the environment variable
+        revealed_dict = test_conf.as_dict(display_sensitive=True)
+        assert revealed_dict[section][key] == secret_value
+
+
+class TestGetConfigPerKeyBackendKwargsMasking:
+    """Tests that GET /config masks per-key backend kwarg options loaded via environment variables."""
+
+    @pytest.fixture(autouse=True)
+    def setup_config_exposure(self):
+        with conf_vars({("api", "expose_config"): "True"}):
+            yield
+
+    @pytest.mark.parametrize(
+        ("env_var", "section", "option", "value", "expected_masked_or_value"),
+        [
+            (
+                "AIRFLOW__SECRETS__BACKEND_KWARG__SECRET_ID",
+                SECTION_SECRETS,
+                PER_KEY_OPTION_SECRETS,
+                "my_secret_backend_kwarg",
+                OPTION_VALUE_SENSITIVE_HIDDEN,
+            ),
+            (
+                "AIRFLOW__WORKERS__SECRETS_BACKEND_KWARG__SECRET_ID",
+                SECTION_WORKERS,
+                PER_KEY_OPTION_WORKERS,
+                "my_worker_backend_kwarg",
+                OPTION_VALUE_SENSITIVE_HIDDEN,
+            ),
+            (
+                "AIRFLOW__CORE__PARALLELISM",
+                SECTION_CORE,
+                OPTION_KEY_PARALLELISM,
+                OPTION_VALUE_PARALLELISM,
+                OPTION_VALUE_PARALLELISM,
+            ),
+        ],
+    )
+    def test_get_config_masks_per_key_secrets_core_backend_kwargs(
+        self, test_client, monkeypatch, env_var, section, option, value, expected_masked_or_value
+    ):
+        """``GET /config`` must redact synthetic per-key options under both
+        the ``secrets`` and ``workers`` sections when ``display_sensitive=False``,
+        while non-sensitive options remain unmasked."""
+        monkeypatch.setenv(env_var, value)
+        response = test_client.get("/config", headers=HEADERS_JSON)
+        assert response.status_code == 200
+
+        response_json = response.json()
+        sections_map = {
+            s["name"]: {o["key"]: o["value"] for o in s["options"]} for s in response_json["sections"]
+        }
+
+        assert section in sections_map, f"Section '{section}' not found in API response"
+        assert option in sections_map[section], f"Option '{option}' not found in section '{section}'"
+        assert sections_map[section][option] == expected_masked_or_value

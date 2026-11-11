@@ -590,6 +590,38 @@ class AirflowConfigParser(ConfigParser):
         sensitive.update(depr_section, depr_option)
         return sensitive
 
+    def _names_sensitive_team_per_key_option(self, section: str, key: str) -> bool:
+        """
+        Check dynamically named team-scoped secrets-backend options.
+
+        Team-scoped environment variables are represented as a team
+        section and an option containing the base section name.
+
+        For example:
+            team_a / _secrets__backend_kwarg__secret_id
+
+        The team name is not parsed, so underscores in team names
+        do not affect detection.
+        """
+        env_var = self._env_var_name(section, key).upper()
+
+        if not env_var.startswith(ENV_VAR_PREFIX):
+            return False
+
+        if "___" not in env_var:
+            return False
+
+        for base_section, prefix in self._PER_KEY_SENSITIVE_PREFIXES.items():
+            option_tail = f"___{base_section.upper()}__{prefix.upper()}"
+
+            # Ensure a non-empty team name precedes the option tail.
+            before, separator, _ = env_var.partition(option_tail)
+
+            if separator and len(before) > len(ENV_VAR_PREFIX):
+                return True
+
+        return False
+
     def _names_sensitive_team_env_var(self, env_var: str) -> bool:
         """
         Check whether an environment variable name is a team scoped override of a sensitive option.
@@ -618,38 +650,81 @@ class AirflowConfigParser(ConfigParser):
                     return True
         return False
 
+    # Dynamically named per-key options that are sensitive by prefix,
+    # keyed by their base section name.
+    #
+    # These options cannot be listed in sensitive_config_values because
+    # the option name is user-defined, for example:
+    # backend_kwarg__connections_prefix.
+    #
+    # See https://github.com/apache/airflow/issues/71037
+    _PER_KEY_SENSITIVE_PREFIXES: dict[str, str] = {
+        "secrets": "backend_kwarg__",
+        "workers": "secrets_backend_kwarg__",
+    }
+
     def is_sensitive_option(self, section: str, key: str) -> bool:
         """
         Check whether the value of ``key`` in ``section`` is registered as sensitive.
 
-        Options are registered as sensitive under their base section name, while a team scoped
-        override of the very same option is held by a ``<team name>=<section>`` config file section
-        or by an ``AIRFLOW__<TEAM>___<SECTION>__<KEY>`` environment variable. Both of those
-        spellings are resolved back to the base option here, so that a team scoped value is treated
-        exactly like the base one. A name that does not resolve to a registered option is not
-        sensitive - so this only ever recognises more options as sensitive, never fewer.
+        Options are registered as sensitive under their base section name, while a team
+        scoped override of the same option is held by a ``<team name>=<section>``
+        configuration section or by an ``AIRFLOW__<TEAM>___<SECTION>__<KEY>``
+        environment variable.
 
-        :param section: section name, either a base one or a team scoped one
-        :param key: option name
-        :return: True if the value of the option should be treated as sensitive
+        Both spellings are resolved back to the base option so that a team scoped value
+        receives the same sensitivity treatment as its base configuration.
+
+        Per-key secrets-backend-kwarg options are dynamically named. Their option names
+        are user-defined, so they cannot be registered individually in
+        ``sensitive_config_values``. They are therefore recognised by their section
+        and option-name prefix.
+
+        :param section: Configuration section, either base or team scoped.
+        :param key: Configuration option name.
+        :return: True if the configuration value should be treated as sensitive.
         """
         section = section.lower()
         key = key.lower()
+
+        # First check the exact section and option.
         if (section, key) in self.sensitive_config_values:
             return True
+
+        # Resolve a team-scoped section to its base section.
+        # Example: team_a=secrets -> secrets.
         base_section = base_section_name(section)
+
         if base_section != section:
             if (base_section, key) in self.sensitive_config_values:
                 return True
-            # A team scoped ``_cmd`` / ``_secret`` fallback is not resolved into its value, so it
-            # stays in the output as configured and has to be recognised on its own.
+
+            # Team-scoped _cmd and _secret fallback values are not
+            # resolved into their actual values, so check them explicitly.
             for fallback_suffix in ("_cmd", "_secret"):
                 if not key.endswith(fallback_suffix):
                     continue
-                if (base_section, key.removesuffix(fallback_suffix)) in self.sensitive_config_values:
+
+                if (
+                    base_section,
+                    key.removesuffix(fallback_suffix),
+                ) in self.sensitive_config_values:
                     return True
-        # A team scoped environment variable is reported under the section and key its name splits
-        # into, which is neither the base nor the team scoped section name.
+
+        # Recognise dynamically named secrets-backend options.
+        # This also covers team-scoped config-file sections because
+        # base_section_name() resolves them to their base section.
+        per_key_prefix = self._PER_KEY_SENSITIVE_PREFIXES.get(base_section)
+
+        if per_key_prefix and key.startswith(per_key_prefix):
+            return True
+        # Recognise team-scoped environment-variable representations
+        # of dynamically named secrets-backend options.
+        if self._names_sensitive_team_per_key_option(section, key):
+            return True
+        # Team-scoped environment variables have a different representation
+        # when parsed by the configuration parser. Check their original
+        # environment-variable spelling as well.
         return self._names_sensitive_team_env_var(self._env_var_name(section, key))
 
     def _update_defaults_from_string(self, config_string: str) -> None:
