@@ -19,10 +19,11 @@
 Compatibility module for secrets_masker.
 
 This module provides backward compatibility for providers that still import
-from airflow.sdk.execution_time.secrets_masker. The actual implementation
-has been moved to airflow.sdk._shared.secrets_masker.
-"""
+from airflow.sdk.execution_time.secrets_masker.
 
+Use airflow.sdk.log.mask_secret for masking secrets. Other attributes are
+available from airflow.sdk._shared.secrets_masker.
+"""
 from __future__ import annotations
 
 import warnings
@@ -32,7 +33,8 @@ from airflow.utils.deprecation_tools import DeprecatedImportWarning
 
 warnings.warn(
     "Importing from 'airflow.sdk.execution_time.secrets_masker' is deprecated and will be removed in a future version. "
-    "Please use 'airflow.sdk._shared.secrets_masker' instead.",
+    "Please use 'airflow.sdk.log.mask_secret' for mask_secret and "
+    "'airflow.sdk._shared.secrets_masker' for other attributes.",
     DeprecatedImportWarning,
     stacklevel=2,
 )
