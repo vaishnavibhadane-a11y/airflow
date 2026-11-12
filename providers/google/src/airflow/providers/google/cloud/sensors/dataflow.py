@@ -70,12 +70,13 @@ class DataflowJobStatusSensor(BaseSensorOperator):
     :param poll_interval: Time (seconds) to wait between two consecutive calls to check the job.
     """
 
-    template_fields: Sequence[str] = ("job_id",)
+    template_fields: Sequence[str] = ("job_id", "job_name")
 
     def __init__(
         self,
         *,
-        job_id: str,
+        job_id: str | None = None,
+        job_name: str | None = None,
         expected_statuses: set[str] | str,
         project_id: str = PROVIDE_PROJECT_ID,
         location: str = DEFAULT_DATAFLOW_LOCATION,
@@ -86,7 +87,13 @@ class DataflowJobStatusSensor(BaseSensorOperator):
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        if job_id is None and job_name is None:
+            raise AirflowException("Either job_id or job_name must be provided.")
+
+        if job_id is not None and job_name is not None:
+            raise AirflowException("Only one of job_id or job_name can be provided.")
         self.job_id = job_id
+        self.job_name = job_name 
         self.expected_statuses = (
             {expected_statuses} if isinstance(expected_statuses, str) else expected_statuses
         )
@@ -98,25 +105,36 @@ class DataflowJobStatusSensor(BaseSensorOperator):
         self.poll_interval = poll_interval
 
     def poke(self, context: Context) -> bool:
+        job_id = self.job_id
+        if job_id is None and self.job_name is not None:
+            job = self.hook.find_job_by_name(
+                job_name=self.job_name,
+                project_id=self.project_id,
+                location=self.location,
+            )
+            if job is None:
+                self.log.info("Job with name '%s' not found yet.", self.job_name)
+                return False
+            job_id = job["id"]
         self.log.info(
             "Waiting for job %s to be in one of the states: %s.",
-            self.job_id,
+            job_id,
             ", ".join(self.expected_statuses),
         )
 
         job = self.hook.get_job(
-            job_id=self.job_id,
+            job_id=job_id,
             project_id=self.project_id,
             location=self.location,
         )
 
         job_status = job["currentState"]
-        self.log.debug("Current job status for job %s: %s.", self.job_id, job_status)
+        self.log.debug("Current job status for job %s: %s.", job_id, job_status)
 
         if job_status in self.expected_statuses:
             return True
         if job_status in DataflowJobStatus.TERMINAL_STATES:
-            message = f"Job with id '{self.job_id}' is already in terminal state: {job_status}"
+            message = f"Job with id '{job_id}' is already in state: {job_status}"
             raise AirflowException(message)
 
         return False
@@ -130,6 +148,7 @@ class DataflowJobStatusSensor(BaseSensorOperator):
                 timeout=self.execution_timeout,
                 trigger=DataflowJobStatusTrigger(
                     job_id=self.job_id,
+                    job_name=self.job_name,
                     expected_statuses=self.expected_statuses,
                     project_id=self.project_id,
                     location=self.location,

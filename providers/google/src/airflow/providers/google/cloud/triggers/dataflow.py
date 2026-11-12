@@ -189,16 +189,24 @@ class DataflowJobStatusTrigger(BaseTrigger):
 
     def __init__(
         self,
-        job_id: str,
+        job_id: str | None,
         expected_statuses: set[str],
         project_id: str | None,
         location: str = DEFAULT_DATAFLOW_LOCATION,
         gcp_conn_id: str = "google_cloud_default",
         poll_sleep: int = 10,
         impersonation_chain: str | Sequence[str] | None = None,
+        job_name: str | None = None,
     ):
         super().__init__()
+        if job_id is None and job_name is None:
+            raise AirflowException("Either job_id or job_name must be provided.")
+
+        if job_id is not None and job_name is not None:
+            raise AirflowException("Only one of job_id or job_name can be provided.")
+
         self.job_id = job_id
+        self.job_name = job_name
         self.expected_statuses = expected_statuses
         self.project_id = project_id
         self.location = location
@@ -218,6 +226,7 @@ class DataflowJobStatusTrigger(BaseTrigger):
                 "gcp_conn_id": self.gcp_conn_id,
                 "poll_sleep": self.poll_sleep,
                 "impersonation_chain": self.impersonation_chain,
+                "job_name": self.job_name,
             },
         )
 
@@ -235,6 +244,25 @@ class DataflowJobStatusTrigger(BaseTrigger):
         """
         try:
             while True:
+                if self.job_id is None and self.job_name is not None:
+                    jobs = await self.async_hook.list_jobs(
+                             project_id=self.project_id,
+                             location=self.location,
+                    )
+
+                    matched_jobs = [job for job in jobs if job.name == self.job_name]
+
+                    if not matched_jobs:
+                        self.log.info("Job with name '%s' not found yet.", self.job_name)
+                        await asyncio.sleep(self.poll_sleep)
+                        continue
+
+                    latest_job = max(
+                        matched_jobs,
+                        key=lambda job: job.create_time or job.start_time,
+                    )
+                    self.job_id = latest_job.id
+
                 job_status = await self.async_hook.get_job_status(
                     job_id=self.job_id,
                     project_id=self.project_id,
