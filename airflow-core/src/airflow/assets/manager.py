@@ -34,6 +34,7 @@ from airflow.models.asset import (
     AssetAliasModel,
     AssetDagRunQueue,
     AssetEvent,
+    AssetEventType,
     AssetModel,
     AssetPartitionDagRun,
     DagScheduleAssetAliasReference,
@@ -280,6 +281,7 @@ class AssetManager(LoggingMixin):
         partition_key: str | None = None,
         partition_date: datetime | None = None,
         source_is_api: bool = False,
+        event_type: AssetEventType | None = None,
         api_user_teams: set[str] | None = None,
         api_allow_consumer_teams: list[str] | None = None,
         api_allow_global_consumers: bool = True,
@@ -311,6 +313,9 @@ class AssetManager(LoggingMixin):
             API-triggered event. Only used when source_is_api=True. Defaults to True.
         :param callback_sink: If specified, registration callbacks are added
             into the list instead of executed inline.
+        :param event_type: How the event was created. Derived automatically when ``task_instance``
+            is given (``TASK``) or ``source_is_api`` is True (``API``); other callers, such as
+            asset watchers, must pass it explicitly.
         """
         from airflow.models.dag import DagModel
 
@@ -333,13 +338,19 @@ class AssetManager(LoggingMixin):
         cls._add_asset_alias_association(
             alias_names=source_alias_names, asset_model=asset_model, session=session
         )
+        if task_instance:
+            event_type = AssetEventType.SCHEDULER
+        elif source_is_api:
+            event_type = AssetEventType.MANUAL
 
         event_kwargs = {
             "asset_id": asset_model.id,
             "extra": extra or {},
             "partition_key": partition_key,
+            "event_type": event_type,
         }
         if task_instance:
+            
             event_kwargs.update(
                 source_task_id=task_instance.task_id,
                 source_dag_id=task_instance.dag_id,

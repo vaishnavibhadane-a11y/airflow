@@ -34,6 +34,7 @@ from airflow._shared.timezones import timezone
 from airflow.assets.manager import AssetManager
 from airflow.models.asset import (
     AssetAliasModel,
+    AssetEventType,
     AssetDagRunQueue,
     AssetEvent,
     AssetModel,
@@ -563,6 +564,40 @@ class TestAssetManager:
         assert apdr.rollup_fingerprint == expected_fp, (
             "APDR rollup_fingerprint must match compute_rollup_fingerprint(timetable)"
         )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            pytest.param(
+                {"source_is_api": True, "api_user_teams": set()}, AssetEventType.MANUAL, id="manual"
+            ),
+            pytest.param(
+                {"event_type": AssetEventType.ASSET_WATCHER}, AssetEventType.ASSET_WATCHER, id="watcher"
+            ),
+            pytest.param({}, None, id="unspecified"),
+        ],
+    )
+    def test_register_asset_change_sets_event_type(self, session, kwargs, expected):
+        asset = Asset(uri="test://asset1", name="test_asset_uri", group="asset")
+        session.add(AssetModel(uri="test://asset1/", name="test_asset_uri", group="asset"))
+        session.flush()
+
+        event = AssetManager().register_asset_change(asset=asset, session=session, **kwargs)
+
+        assert event is not None
+        assert event.event_type == (expected.value if expected else None)
+
+    def test_register_asset_change_from_task_sets_scheduler_event_type(self, session, dag_maker):
+        asset = Asset(uri="test://asset1", name="test_asset_uri", group="asset")
+        with dag_maker(dag_id="producer", session=session):
+            EmptyOperator(task_id="produce", outlets=[asset])
+        [ti] = dag_maker.create_dagrun(session=session).get_task_instances(session=session)
+
+        event = AssetManager().register_asset_change(task_instance=ti, asset=asset, session=session)
+
+        assert event is not None
+        assert event.event_type == AssetEventType.SCHEDULER.value
+        assert event.source_dag_id == "producer"
 
     @pytest.mark.usefixtures("testing_dag_bundle")
     def test_register_asset_change_queues_stale_dag(self, session, mock_task_instance):

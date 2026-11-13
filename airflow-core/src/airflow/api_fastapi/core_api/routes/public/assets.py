@@ -33,6 +33,7 @@ from airflow.api_fastapi.common.db.common import SessionDep, paginated_select
 from airflow.api_fastapi.common.parameters import (
     BaseParam,
     FilterParam,
+    FilterOptionEnum,
     OptionalDateTimeQuery,
     QueryAssetAliasNamePatternSearch,
     QueryAssetAliasNamePrefixPatternSearch,
@@ -78,6 +79,7 @@ from airflow.configuration import conf
 from airflow.exceptions import ParamValidationError
 from airflow.models.asset import (
     AssetAliasModel,
+    AssetEventType,
     AssetDagRunQueue,
     AssetEvent,
     AssetModel,
@@ -350,6 +352,17 @@ def get_asset_events(
     source_map_index: Annotated[
         FilterParam[int | None], Depends(filter_param_factory(AssetEvent.source_map_index, int | None))
     ],
+    event_type: Annotated[
+    FilterParam[list[AssetEventType] | None],
+        Depends(
+            filter_param_factory(
+                AssetEvent.event_type,
+                list[AssetEventType] | None,
+                FilterOptionEnum.IN,
+                description="Filter by how the event was created: scheduler, manual or asset_watcher.",
+            )
+        ),
+    ],
     name_pattern: QueryAssetNamePatternSearch,
     name_prefix_pattern: QueryAssetNamePrefixPatternSearch,
     timestamp_range: Annotated[RangeFilter, Depends(datetime_range_filter_factory("timestamp", AssetEvent))],
@@ -369,6 +382,7 @@ def get_asset_events(
             source_task_id,
             source_run_id,
             source_map_index,
+            event_type,
             name_pattern,
             name_prefix_pattern,
             timestamp_range,
@@ -421,6 +435,7 @@ def create_asset_event(
         timestamp=timestamp,
         extra=body.extra,
         partition_key=body.partition_key,
+        event_type=AssetEventType.MANUAL,
         source_is_api=True,
         api_user_teams=api_user_teams,
         api_allow_consumer_teams=api_allow_consumer_teams,

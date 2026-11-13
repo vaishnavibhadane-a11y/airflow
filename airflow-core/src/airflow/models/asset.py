@@ -16,6 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 from __future__ import annotations
+import enum
 
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ import sqlalchemy as sa
 from sqlalchemy import (
     JSON,
     Column,
+    Enum,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -796,6 +798,17 @@ association_table = Table(
     Index("idx_dagrun_asset_events_event_id", "event_id"),
 )
 
+class AssetEventType(str, enum.Enum):
+    """How an asset event was created."""
+    SCHEDULER = "scheduler"
+    """Emitted by a task outlet, regardless of how the DAG Run was started."""
+    MANUAL = "manual" 
+    """Created by a user through the REST API or the UI."""
+    ASSET_WATCHER = "asset_watcher"
+    """Emitted by an AssetWatcher trigger."""
+
+    def __str__(self) -> str:
+        return self.value
 
 class AssetEvent(Base):
     """
@@ -809,6 +822,7 @@ class AssetEvent(Base):
     :param source_map_index: the map_index of the TI which updated the asset
     :param timestamp: the time the event was logged
     :param partition_key: the key for the partition associated with event, if applicable
+    :param event_type: how the event was created; see :class:`AssetEventType`
 
     We use relationships instead of foreign keys so that asset events are not deleted even
     if the foreign key object is.
@@ -823,6 +837,14 @@ class AssetEvent(Base):
     source_map_index: Mapped[int | None] = mapped_column(Integer, nullable=True, server_default="-1")
     timestamp: Mapped[datetime] = mapped_column(UtcDateTime, default=timezone.utcnow, nullable=False)
     partition_key: Mapped[str | None] = mapped_column(StringID(), nullable=True)
+    event_type: Mapped[AssetEventType | None] = mapped_column(
+        Enum(
+            AssetEventType,
+            native_enum=False,
+            length=32,
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+        ), nullable=True
+    )
 
     __tablename__ = "asset_event"
     __table_args__ = (

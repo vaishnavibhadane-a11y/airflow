@@ -22,6 +22,7 @@ import { useFiltersHandler, type FilterableSearchParamsKeys } from "src/utils/us
 
 const FILTER_KEYS: Array<FilterableSearchParamsKeys> = [
   SearchParamsKeys.ASSET_EVENT_DATE_RANGE,
+  SearchParamsKeys.ASSET_EVENT_TYPE,
   SearchParamsKeys.DAG_ID,
   SearchParamsKeys.TASK_ID,
 ];

@@ -34,6 +34,7 @@ from airflow.models.asset import (
     AssetAliasModel,
     AssetDagRunQueue,
     AssetEvent,
+    AssetEventType,
     AssetModel,
     AssetWatcherModel,
     DagScheduleAssetReference,
@@ -967,6 +968,44 @@ class TestGetAssetEventsPerDagScoping(TestAssets):
         # The count must be scoped too, so the existence of hidden events does not leak.
         assert body["total_entries"] == len(expected_ids)
 
+    @pytest.mark.parametrize(
+        ("event_types", "expected"),
+        [
+            pytest.param(["scheduler"], ["scheduler"], id="scheduler"),
+            pytest.param(["manual"], ["manual"], id="manual"),
+            pytest.param(["asset_watcher"], ["asset_watcher"], id="asset-watcher"),
+            pytest.param(["scheduler", "manual"], ["scheduler", "manual"], id="scheduler-and-manual"),
+            pytest.param([], ["scheduler", "manual", "asset_watcher", None], id="no-filter"),
+        ],
+    )
+    def test_filter_by_event_type(self, test_client, session, event_types, expected):
+        assets = _create_assets(session)
+        for index, event_type in enumerate(
+            (AssetEventType.SCHEDULER, AssetEventType.MANUAL, AssetEventType.ASSET_WATCHER, None)
+        ):
+            session.add(
+                AssetEvent(
+                    asset_id=assets[0].id,
+                    source_dag_id="source_dag_id" if event_type is AssetEventType.SCHEDULER else None,
+                    event_type=event_type.value if event_type else None,
+                    timestamp=DEFAULT_DATE + timedelta(seconds=index),
+                )
+            )
+        session.commit()
+
+        response = test_client.get(
+            "/assets/events", params={"event_type": event_types, "order_by": "timestamp"}
+        )
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["total_entries"] == len(expected)
+        assert [row["event_type"] for row in body["asset_events"]] == expected
+
+    def test_filter_by_invalid_event_type_returns_422(self, test_client):
+        response = test_client.get("/assets/events", params={"event_type": "task"})
+        assert response.status_code == 422
+
 
 class TestGetAssetEvents(TestAssets):
     def test_should_respond_200(self, test_client, session):
@@ -1014,6 +1053,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
+                    "event_type": None,
                 },
                 {
                     "id": 2,
@@ -1044,6 +1084,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
+                    "event_type": None,
                 },
             ],
             "total_entries": 2,
@@ -1232,6 +1273,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
+                    "event_type": None,
                 },
                 {
                     "id": 2,
@@ -1262,6 +1304,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
+                    "event_type": None,
                 },
             ],
             "total_entries": 2,
@@ -1575,6 +1618,7 @@ class TestPostAssetEvents(TestAssets):
             "created_dagruns": [],
             "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
             "partition_key": None,
+            "event_type": "manual",
         }
         check_last_log(session, dag_id=None, event="create_asset_event", logical_date=None)
 
@@ -1637,6 +1681,7 @@ class TestPostAssetEvents(TestAssets):
             "created_dagruns": [],
             "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
             "partition_key": None,
+            "event_type": "manual",
         }
 
     def test_should_update_asset_endpoint(self, test_client, session):
@@ -1691,6 +1736,7 @@ class TestPostAssetEventsTeamResolution(TestAssets):
             source_run_id=None,
             partition_key=None,
             created_dagruns=[],
+            event_type="manual",
         )
         # MagicMock uses 'name' internally for repr, so it must be set separately.
         m.name = asset.name

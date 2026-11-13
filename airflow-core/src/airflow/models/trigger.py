@@ -32,7 +32,7 @@ from sqlalchemy.sql.functions import coalesce
 from airflow._shared.timezones import timezone
 from airflow.assets.manager import AssetManager
 from airflow.configuration import conf
-from airflow.models.asset import AssetWatcherModel
+from airflow.models.asset import AssetWatcherModel, AssetEventType
 from airflow.models.base import Base
 from airflow.models.taskinstance import TaskInstance
 from airflow.serialization.enums import stringify_encoding_keys
@@ -297,6 +297,7 @@ class Trigger(Base):
             AssetManager.register_asset_change(
                 asset=asset.to_serialized(),
                 extra={"from_trigger": True, "payload": event.payload},
+                event_type=AssetEventType.ASSET_WATCHER,
                 session=session,
             )
         if trigger.callback:
