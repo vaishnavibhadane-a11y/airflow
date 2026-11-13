@@ -457,6 +457,7 @@ class TestCloudwatchTaskHandler:
 
         assert any("Normal task log" in event for event in events)
         assert any("Triggerer log" in event for event in events)
+
     def test_get_trigger_stream_names_pagination(self, monkeypatch):
         stream_prefix = f"{self.remote_log_stream}.trigger."
         first_stream = f"{stream_prefix}123.log"
@@ -489,6 +490,48 @@ class TestCloudwatchTaskHandler:
         assert len(calls) == 2
         assert calls[0]["next_token"] is None
         assert calls[1]["next_token"] == "next-page-token"
+
+    def test_get_log_stream_names_does_not_discover_trigger_streams_for_unfinished_task(self, monkeypatch):
+        self.ti.state = State.RUNNING
+
+        def fail_if_called(relative_path):
+            raise AssertionError("Triggerer stream discovery should not be called")
+
+        monkeypatch.setattr(
+            self.cloudwatch_task_handler.io,
+            "get_trigger_stream_names",
+            fail_if_called,
+        )
+
+        result = self.cloudwatch_task_handler.io.get_log_stream_names(self.remote_log_stream, self.ti)
+
+        assert result == [self.remote_log_stream]
+
+    def test_stream_falls_back_when_trigger_stream_discovery_fails(self, monkeypatch):
+        current_time = int(time.time()) * 1000
+        generate_log_events(
+            self.conn,
+            self.remote_log_group,
+            self.remote_log_stream,
+            [{"timestamp": current_time, "message": "Normal task log"}],
+        )
+
+        self.ti.state = State.SUCCESS
+
+        def mock_get_log_stream_names(relative_path, ti):
+            raise RuntimeError("CloudWatch discovery failed")
+
+        monkeypatch.setattr(
+            self.cloudwatch_task_handler.io,
+            "get_log_stream_names",
+            mock_get_log_stream_names,
+        )
+
+        messages, logs = self.cloudwatch_task_handler.io.stream(self.remote_log_stream, self.ti)
+
+        assert any("Failed to discover Triggerer log streams" in message for message in messages)
+        assert any("Normal task log" in log for log_stream in logs for log in log_stream)
+
     @pytest.mark.parametrize(
         ("end_date", "expected_end_time"),
         [
