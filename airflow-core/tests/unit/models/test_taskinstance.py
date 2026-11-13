@@ -100,7 +100,7 @@ from airflow.sdk import (
 from airflow.sdk.api.datamodels._generated import AssetEventResponse, AssetResponse
 from airflow.sdk.definitions.callback import AsyncCallback
 from airflow.sdk.definitions.deadline import DeadlineReference
-from airflow.sdk.definitions.param import process_params
+from airflow.sdk.definitions.param import Param, process_params
 from airflow.sdk.definitions.taskgroup import TaskGroup
 from airflow.sdk.execution_time.comms import AssetEventsResult
 from airflow.serialization.definitions.assets import SerializedAsset
@@ -1803,6 +1803,69 @@ class TestTaskInstance:
 
         params = process_params(ti.task.dag, ti.task, dag_run.conf, suppress_exception=False)
         assert params["override"] is False
+
+    @conf_vars({("core", "dag_run_conf_overrides_params"): "False"})
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_from_dag_run_conf_when_override_disabled(
+        self, mock_mask_secret, create_task_instance
+    ):
+        ti = create_task_instance()
+        dag_run = ti.dag_run
+        secret = "my-test-secret"
+        dag_run.conf = {"password": secret}
+        ti.task.params = {
+            "password": Param(
+                default="task-default",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(
+            ti.task.dag, ti.task, dag_run.conf, suppress_exception=False
+        )
+
+        mock_mask_secret.assert_any_call(secret)
+        assert params["password"] == "task-default"
+        assert dag_run.conf["password"] == secret
+
+    @conf_vars({("core", "dag_run_conf_overrides_params"): "True"})
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_from_dag_run_conf_when_override_enabled(
+        self, mock_mask_secret, create_task_instance
+    ):
+        ti = create_task_instance()
+        dag_run = ti.dag_run
+        secret = "my-test-secret"
+        dag_run.conf = {"password": secret}
+        ti.task.params = {
+            "password": Param(
+                default="task-default",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(
+            ti.task.dag, ti.task, dag_run.conf, suppress_exception=False
+        )
+
+        mock_mask_secret.assert_any_call(secret)
+        assert params["password"] == secret
+        assert dag_run.conf["password"] == secret
+
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_default(self, mock_mask_secret, create_task_instance):
+        ti = create_task_instance()
+        ti.task.params = {
+            "password": Param(
+                default="default-secret",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(ti.task.dag, ti.task, None, suppress_exception=False)
+
+        mock_mask_secret.assert_any_call("default-secret")
+        assert params["password"] == "default-secret"
 
     def test_set_duration(self):
         task = EmptyOperator(task_id="op", email="test@test.test")
