@@ -370,6 +370,22 @@ class TestHttpHook:
             self.get_hook.run_with_advanced_retry(endpoint="v1/test", _retry_args=retry_args)
         assert self.get_hook._retry_obj.stop.max_attempt_number == mock_session_send.call_count
 
+    def test_run_and_check_logs_response_details(self, requests_mock, caplog):
+        
+        requests_mock.get(
+            "http://test:8080/v1/test",
+            status_code=200,
+            text='{"ok": true}',
+            reason="OK",
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            response = self.get_hook.run("v1/test")
+
+        assert response.status_code == 200
+        assert "GET http://test:8080/v1/test 200" in caplog.text
+
+
     def test_run_with_advanced_retry(self, requests_mock):
         requests_mock.get("http://test:8080/v1/test", status_code=200, reason="OK")
 
