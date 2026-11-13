@@ -58,6 +58,9 @@ There are very many reasons why your task might not be getting scheduled. Here a
   upstream from the task need to be in a ``success`` state. Also,
   if you have set ``depends_on_past=True``, the previous task instance
   needs to have succeeded or been skipped (except if it is the first run for that task).
+  Also, if you have set ``depends_on_previous_task_ids``, each task listed there
+  must have succeeded or been skipped in the previous Dag run (a listed task with
+  no instance in that run does not block).
   Also, if ``wait_for_downstream=True``, make sure you understand
   what it means - all tasks *immediately* downstream of the *previous*
   task instance must have succeeded or been skipped.
