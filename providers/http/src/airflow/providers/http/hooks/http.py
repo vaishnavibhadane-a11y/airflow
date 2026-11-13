@@ -528,6 +528,14 @@ class AsyncHttpSession(LoggingMixin):
                 auth=self.auth,
                 **extra_options,
             )
+            
+            self.log.debug(
+                "HTTP request completed: method=%s, url=%s, status_code=%s",
+                self.method,
+                url,
+                response.status,
+            )
+
             response.raise_for_status()
             return response
 

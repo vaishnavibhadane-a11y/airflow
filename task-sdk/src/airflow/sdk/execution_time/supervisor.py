@@ -2603,7 +2603,7 @@ def _configure_logging(log_path: str, client: Client) -> tuple[FilteringBoundLog
 
     log_file = init_log_file(log_path)
 
-    json_logs = True
+    json_logs = conf.getboolean("logging", "structured_task_logs", fallback=True)
     if json_logs:
         log_file_descriptor = log_file.open("ab")
         underlying_logger: WrappedLogger = structlog.BytesLogger(cast("BinaryIO", log_file_descriptor))
@@ -2612,7 +2612,7 @@ def _configure_logging(log_path: str, client: Client) -> tuple[FilteringBoundLog
         underlying_logger = structlog.WriteLogger(cast("TextIO", log_file_descriptor))
 
     with _remote_logging_conn(client):
-        processors = logging_processors(json_output=json_logs)
+        processors = logging_processors(json_output=json_logs, colors=False)
     logger = structlog.wrap_logger(underlying_logger, processors=processors, logger_name="task").bind()
 
     return logger, log_file_descriptor
