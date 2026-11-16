@@ -765,3 +765,67 @@ class PluginsOperations(BaseOperations):
         """List plugin import errors from the API server."""
         self.response = self.client.get("plugins/importErrors")
         return PluginImportErrorCollectionResponse.model_validate_json(self.response.content)
+
+
+class TasksOperations(BaseOperations):
+    """Operations for DAG tasks."""
+
+    def list(
+        self,
+        dag_id: str,
+        order_by: str = "task_id",
+    ) -> httpx.Response:
+        """List tasks in a DAG."""
+        self.response = self.client.get(
+            f"/dags/{dag_id}/tasks",
+            params={"order_by": order_by},
+        )
+        return self.response
+
+    def get(
+        self,
+        dag_id: str,
+        task_id: str,
+    ) -> httpx.Response:
+        """Get a task from a DAG."""
+        self.response = self.client.get(f"/dags/{dag_id}/tasks/{task_id}")
+        return self.response
+
+
+class TaskInstancesOperations(BaseOperations):
+    """Operations for DAG task instances."""
+
+    def list(
+        self,
+        dag_id: str,
+        dag_run_id: str,
+        limit: int = 50,
+        offset: int = 0,
+        order_by: str = "map_index",
+        cursor: str | None = None,
+    ) -> httpx.Response:
+        """List task instances in a DAG run."""
+        params = {
+            "limit": limit,
+            "offset": offset,
+            "order_by": order_by,
+        }
+
+        if cursor is not None:
+            params["cursor"] = cursor
+
+        self.response = self.client.get(
+            f"/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances",
+            params=params,
+        )
+        return self.response
+
+    def get(
+        self,
+        dag_id: str,
+        dag_run_id: str,
+        task_id: str,
+    ) -> httpx.Response:
+        """Get a task instance."""
+        self.response = self.client.get(f"/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}")
+        return self.response
