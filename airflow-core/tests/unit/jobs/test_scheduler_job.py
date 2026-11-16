@@ -328,6 +328,69 @@ class TestSchedulerJob:
 
         _clean_db()
 
+
+
+    def test_queued_dagrun_with_unresolvable_pinned_version_is_failed(self, dag_maker, session):
+        with dag_maker(dag_id="test_unresolvable_pinned_run"):
+            EmptyOperator(task_id="mytask")
+
+        dag_run = dag_maker.create_dagrun(
+            run_type=DagRunType.MANUAL,
+            state=State.QUEUED,
+        )
+
+        dag_run.bundle_version = "0123456789abcdef"
+        dag_run.created_dag_version_id = None
+
+        session.merge(dag_run)
+        session.flush()
+
+        self.job_runner = SchedulerJobRunner(
+            job=Job(),
+            executors=[self.null_exec],
+        )
+
+        self.job_runner._start_queued_dagruns(session)
+        session.flush()
+
+        dag_run = session.scalars(
+            select(DagRun).where(DagRun.dag_id == "test_unresolvable_pinned_run")
+        ).one()
+
+        assert dag_run.state == State.FAILED
+
+
+    def test_queued_dagrun_without_pinned_version_keeps_fallback_behavior(self, dag_maker, session):
+        with dag_maker(dag_id="test_unpinned_run_fallback"):
+            EmptyOperator(task_id="mytask")
+
+        dag_run = dag_maker.create_dagrun(
+            run_type=DagRunType.MANUAL,
+            state=State.QUEUED,
+        )
+
+        # An unpinned run should continue to resolve using the existing fallback.
+        dag_run.bundle_version = None
+        dag_run.created_dag_version_id = None
+
+        session.merge(dag_run)
+        session.flush()
+
+        self.job_runner = SchedulerJobRunner(
+            job=Job(),
+            executors=[self.null_exec],
+        )
+
+        self.job_runner._start_queued_dagruns(session)
+        session.flush()
+
+        dag_run = session.scalars(
+            select(DagRun).where(DagRun.dag_id == "test_unpinned_run_fallback")
+        ).one()
+
+        assert dag_run.state == State.RUNNING
+
+
     @pytest.fixture(autouse=True)
     def set_instance_attrs(self) -> Generator:
         # Speed up some tests by not running the tasks, just look at what we
