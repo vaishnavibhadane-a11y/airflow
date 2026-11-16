@@ -1095,6 +1095,8 @@ class TestSchedulerJob:
             "scheduler.tasks.killed_externally",
             tags={"dag_id": dag_id, "task_id": ti1.task_id},
         )
+
+
     @mock.patch("airflow.jobs.scheduler_job_runner.TaskCallbackRequest")
     @mock.patch("airflow._shared.observability.metrics.stats._get_backend")
     def test_process_executor_events_stale_success_when_scheduled_after_reschedule(
@@ -1116,6 +1118,8 @@ class TestSchedulerJob:
 
         session = settings.Session()
         with dag_maker(dag_id=dag_id, fileloc="/test_path1/"):
+
+            
             class DummySensor(BaseSensorOperator):
                 def poke(self, context):
                     return False
