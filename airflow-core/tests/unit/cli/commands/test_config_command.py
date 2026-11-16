@@ -313,6 +313,9 @@ class TestCliConfigList:
         # Confirms that the sensitive keys were masked with '< hidden >' instead of real values:
         assert "backend_kwarg__secret_id = < hidden >" in output
         assert "secrets_backend_kwarg__secret_id = < hidden >" in output
+        lines = output.splitlines()
+        assert lines.count("backend_kwarg__secret_id = < hidden >") == 2
+        assert lines.count("secrets_backend_kwarg__secret_id = < hidden >") == 2
 
 
 class TestCliConfigGetValue:

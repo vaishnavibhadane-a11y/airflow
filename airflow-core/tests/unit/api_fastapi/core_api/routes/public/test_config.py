@@ -540,26 +540,6 @@ class TestPerKeyBackendKwargMasking(TestConfigEndpoint):
         ):
             yield
 
-    # Commenting the method 'test_get_config_masks_per_key_secrets_backend_kwargs' as we are mocking as_dict,
-    # whereas the centralised masking logic is available in
-    # is_sensitive_option which is called internally in _as_dict() but to check the sensitivity
-    # for core, secrets and workers using "/"config" is covered as part of
-    # test method test_get_config_masks_per_key_secrets_core_backend_kwargs
-    # def test_get_config_masks_per_key_secrets_backend_kwargs(self, test_client):
-    #     """``GET /config`` must redact synthetic per-key options under both
-    #     the ``secrets`` and ``workers`` sections when
-    #     ``display_sensitive=False`` (the API-server default)."""
-    #     response = test_client.get("/config", headers=HEADERS_JSON)
-    #     assert response.status_code == 200
-
-    #     sections = {
-    #         s["name"]: {o["key"]: o["value"] for o in s["options"]} for s in response.json()["sections"]
-    #     }
-    #     assert sections[SECTION_SECRETS][PER_KEY_OPTION_SECRETS] == OPTION_VALUE_SENSITIVE_HIDDEN
-    #     assert sections[SECTION_WORKERS][PER_KEY_OPTION_WORKERS] == OPTION_VALUE_SENSITIVE_HIDDEN
-    #     # Non-sensitive option in the same response must remain untouched.
-    #     assert sections[SECTION_CORE][OPTION_KEY_PARALLELISM] == OPTION_VALUE_PARALLELISM
-
     def test_get_config_value_masks_per_key_secrets_backend_kwarg(self, test_client):
         """``GET /config/section/{section}/option/{option}`` must redact a
         per-key synthetic option the same way the section-dump does."""
