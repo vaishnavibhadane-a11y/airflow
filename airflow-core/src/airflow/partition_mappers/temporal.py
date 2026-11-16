@@ -175,7 +175,18 @@ class _BaseTemporalMapper(PartitionMapper):
         self._timezone = timezone
 
     def to_downstream(self, key: str) -> str:
-        dt = datetime.strptime(key, self.input_format)
+        try:
+            dt = datetime.strptime(key, self.input_format)
+        except ValueError:
+            dt = _parse_default_key(key)
+            if dt is None:
+                raise
+        return self._to_downstream_key(dt)
+
+    def to_rollup_downstream(self, key: str) -> str:
+        return self._to_downstream_key(datetime.strptime(key, self.input_format))
+
+    def _to_downstream_key(self, dt: datetime) -> str:
         if dt.tzinfo is None:
             dt = make_aware(dt, self._timezone)
         else:
@@ -450,6 +461,37 @@ class StartOfYearMapper(_BaseTemporalMapper):
             second=0,
             microsecond=0,
         )
+
+
+_DEFAULT_KEY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    _compile_output_format_regex(mapper.default_output_format, {"quarter": r"[1-4]"})
+    for mapper in (
+        StartOfHourMapper,
+        StartOfDayMapper,
+        StartOfWeekMapper,
+        StartOfMonthMapper,
+        StartOfQuarterMapper,
+        StartOfYearMapper,
+    )
+)
+
+
+def _parse_default_key(key: str) -> datetime | None:
+    """Parse a default temporal mapper output into the start of its period."""
+    for pattern in _DEFAULT_KEY_PATTERNS:
+        match = pattern.fullmatch(key)
+        if match is None:
+            continue
+        parts = match.groupdict()
+        month = (int(parts["quarter"]) - 1) * 3 + 1 if "quarter" in parts else int(parts.get("m", 1))
+        try:
+            dt = datetime(int(parts["Y"]), month, int(parts.get("d", 1)), int(parts.get("H", 0)))
+        except ValueError:
+            return None
+        if "V" in parts and (dt.weekday() != 0 or dt.isocalendar().week != int(parts["V"])):
+            return None
+        return dt
+    return None
 
 
 class FanOutMapper(PartitionMapper):
