@@ -102,6 +102,8 @@ from airflow.models.taskinstancekey import TaskInstanceKey
 from airflow.models.taskmap import TaskMap
 from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.xcom import XCOM_RETURN_KEY, LazyXComSelectSequence, XComModel
+from airflow.serialization.decoders import decode_deadline_alert
+from airflow.serialization.definitions.deadline import DeadlineAlertFields, SerializedVariableInterval
 from airflow.serialization.enums import stringify_encoding_keys
 from airflow.settings import task_instance_mutation_hook
 from airflow.task.priority_strategy import validate_and_load_priority_weight_strategy
@@ -117,6 +119,7 @@ from airflow.utils.session import NEW_SESSION, create_session, provide_session
 from airflow.utils.span_status import SpanStatus
 from airflow.utils.sqlalchemy import ExecutorConfigType, ExtendedJSON, UtcDateTime
 from airflow.utils.state import DagRunState, State, TaskInstanceState
+
 
 TR = TaskReschedule
 
@@ -259,7 +262,34 @@ def _recalculate_dagrun_queued_at_deadlines(
 
     for deadline, deadline_alert in results:
         # We can't use evaluate_with() since the new queued_at is not written to the DB yet.
-        deadline_interval = timedelta(seconds=deadline_alert.interval)
+        try:
+            decoded_alert = decode_deadline_alert(
+                {
+                    DeadlineAlertFields.REFERENCE: deadline_alert.reference,
+                    DeadlineAlertFields.INTERVAL: deadline_alert.interval,
+                    DeadlineAlertFields.CALLBACK: deadline_alert.callback_def,
+                }
+            )
+            deadline_interval = decoded_alert.interval
+        except (ValueError, TypeError):
+            log.warning(
+                "Error while recalculating deadline %s for DagRun %s.%s, leaving it unchanged",
+                deadline.id,
+                dagrun.dag_id,
+                dagrun.run_id,
+                exc_info=True,
+            )
+            continue
+    
+        if isinstance(deadline_interval, SerializedVariableInterval):
+            log.warning(
+                "Not recalculating variable-backed deadline %s for DagRun %s.%s, leaving it unchanged",
+                deadline.id,
+                dagrun.dag_id,
+                dagrun.run_id,
+            )
+            continue
+
         new_deadline_time = new_queued_at + deadline_interval
 
         log.debug(
