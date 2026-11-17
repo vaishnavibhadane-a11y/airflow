@@ -491,6 +491,34 @@ def disable_capturing():
     sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
 
 
+def test_parse_file_entrypoint_sets_team_name(mocker):
+    events = []
+
+    msg = DagFileParseRequest(
+        file="finance_dag.py",
+        bundle_path="/files/dags",
+        bundle_name="testing",
+        team_name="finance",
+    )
+
+    decoder = MagicMock()
+    decoder._get_response.return_value = msg
+    decoder_factory = mocker.patch.object(comms, "CommsDecoder")
+    decoder_factory.__getitem__.return_value.return_value = decoder
+    mocker.patch(
+        "airflow.sdk.execution_time.context.set_current_team_name",
+        side_effect=lambda team_name: events.append(("team", team_name)),
+    )
+    mocker.patch(
+        "airflow.dag_processing.processor._parse_file",
+        side_effect=lambda *args: events.append(("parse", None)),
+    )
+
+    _parse_file_entrypoint()
+
+    assert events == [("team", "finance"), ("parse", None)]
+
+
 @pytest.mark.usefixtures("testing_dag_bundle")
 @pytest.mark.usefixtures("disable_capturing")
 def test_parse_file_entrypoint_parses_dag_callbacks(mocker):

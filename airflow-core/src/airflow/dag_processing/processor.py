@@ -125,6 +125,8 @@ class DagFileParseRequest(BaseModel):
     bundle_name: str
     """Bundle name for team-specific executor validation."""
 
+    team_name: str | None = None
+
     callback_requests: list[CallbackRequest] = Field(default_factory=list)
     type: Literal["DagFileParseRequest"] = "DagFileParseRequest"
 
@@ -212,6 +214,7 @@ def _parse_file_entrypoint():
     import structlog
 
     from airflow.sdk.execution_time import comms, task_runner
+    from airflow.sdk.execution_time.context import set_current_team_name
 
     # Parse DAG file, send JSON back up!
     comms_decoder = comms.CommsDecoder[ToDagProcessor, ToManager](
@@ -223,6 +226,7 @@ def _parse_file_entrypoint():
         raise RuntimeError(f"Required first message to be a DagFileParseRequest, it was {msg}")
 
     task_runner.SUPERVISOR_COMMS = comms_decoder
+    set_current_team_name(msg.team_name)
     log = structlog.get_logger(logger_name="task")
 
     result = _parse_file(msg, log)

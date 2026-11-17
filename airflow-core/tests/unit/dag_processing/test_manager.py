@@ -1488,6 +1488,7 @@ class TestDagFileProcessorManager:
 
         with conf_vars({("logging", "dag_processor_log_target"): log_target}):
             manager = DagFileProcessorManager(max_runs=1, processor_timeout=60)
+            manager._get_team_name = mock.Mock(return_value="finance")
             dag_file = DagFileInfo(
                 bundle_name="testing", rel_path=Path("my_dag.py"), bundle_path=Path("/tmp")
             )
@@ -1496,6 +1497,7 @@ class TestDagFileProcessorManager:
 
         _, kwargs = mock_start.call_args
         assert kwargs["subprocess_logs_to_stdout"] is expected_subprocess_logs_to_stdout
+        assert kwargs["team_name"] == "finance"
 
     def test_terminate_orphan_processes_kills_then_closes_processor(self):
         manager = DagFileProcessorManager(max_runs=1)
