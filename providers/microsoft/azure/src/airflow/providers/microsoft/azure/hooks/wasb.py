@@ -584,6 +584,32 @@ class WasbHook(BaseHook):
         for i in range(0, num_blobs_to_delete, 256):
             self.delete_blobs(container_name, *blobs_to_delete[i : i + 256], **kwargs)
 
+    def create_append_blob(self, container_name: str, blob_name: str, **kwargs) -> None:
+        """Create a zero-length AppendBlob."""
+        blob_client = self._get_blob_client(container_name, blob_name)
+        blob_client.create_append_blob(**kwargs)
+
+    def append_block(
+        self,
+        container_name: str,
+        blob_name: str,
+        data: bytes | str,
+        append_position: int | None = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """Append a block of data to an AppendBlob with an optional byte-offset guard."""
+        from azure.storage.blob import AppendPositionAccessConditions
+
+        blob_client = self._get_blob_client(container_name, blob_name)
+        if append_position is not None:
+            kwargs["appendpos_condition"] = AppendPositionAccessConditions(append_position=append_position)
+        return blob_client.append_block(data=data, **kwargs)
+
+    def get_blob_properties(self, container_name: str, blob_name: str, **kwargs):
+        """Return blob properties (including blob_type, size, and committed block count)."""
+        blob_client = self._get_blob_client(container_name, blob_name)
+        return blob_client.get_blob_properties(**kwargs)
+
     def test_connection(self):
         """Test Azure Blob Storage connection."""
         success = (True, "Successfully connected to Azure Blob Storage.")

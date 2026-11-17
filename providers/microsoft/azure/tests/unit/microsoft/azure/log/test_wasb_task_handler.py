@@ -239,3 +239,127 @@ class TestWasbTaskHandler:
             delete_local_copy=True,
             filename_template=None,
         )
+
+    def test_from_config_write_mode_and_validation(self):
+        with conf_vars({("azure_remote_logging", "remote_wasb_log_write_mode"): "append_blob"}):
+            io = WasbRemoteLogIO.from_config()
+            assert io.write_mode == "append_blob"
+
+        with pytest.raises(ValueError, match="Invalid remote_wasb_log_write_mode"):
+            WasbRemoteLogIO(
+                remote_base="remote/log/location",
+                base_log_folder="/tmp/logs",
+                delete_local_copy=False,
+                wasb_container=self.container_name,
+                write_mode="invalid_mode",
+            )
+
+    def test_write_append_blob_creates_and_appends_at_offsets(self, tmp_path):
+        from types import SimpleNamespace
+        from azure.core.exceptions import ResourceNotFoundError
+
+        blobs: dict[str, bytearray] = {}
+        block_counts: dict[str, int] = {}
+        positions: list[int | None] = []
+
+        class FakeAppendHook:
+            def get_blob_properties(self, container, blob_name, **kwargs):
+                if blob_name not in blobs:
+                    raise ResourceNotFoundError("not found")
+                return SimpleNamespace(
+                    blob_type="AppendBlob",
+                    size=len(blobs[blob_name]),
+                    blob_committed_block_count=block_counts[blob_name],
+                )
+
+            def create_append_blob(self, container, blob_name, **kwargs):
+                blobs[blob_name] = bytearray()
+                block_counts[blob_name] = 0
+
+            def append_block(self, container, blob_name, data, append_position=None, **kwargs):
+                positions.append(append_position)
+                assert append_position == len(blobs[blob_name])
+                blobs[blob_name].extend(data if isinstance(data, bytes) else data.encode("utf-8"))
+                block_counts[blob_name] += 1
+
+        io = WasbRemoteLogIO(
+            remote_base="remote/log/location",
+            base_log_folder=str(tmp_path),
+            delete_local_copy=False,
+            wasb_container=self.container_name,
+            write_mode="append_blob",
+        )
+        io.hook = FakeAppendHook()
+
+        assert io.write("cycle 1\n", self.remote_log_location) is True
+        assert io.write("cycle 2\n", self.remote_log_location) is True
+        assert blobs[self.remote_log_location].decode("utf-8") == "cycle 1\ncycle 2\n"
+        assert positions == [0, len(b"cycle 1\n")]
+
+    def test_write_append_blob_falls_back_for_existing_block_blob(self, tmp_path):
+        from types import SimpleNamespace
+
+        io = WasbRemoteLogIO(
+            remote_base="remote/log/location",
+            base_log_folder=str(tmp_path),
+            delete_local_copy=False,
+            wasb_container=self.container_name,
+            write_mode="append_blob",
+        )
+        mock_hook = mock.MagicMock()
+        mock_hook.get_blob_properties.return_value = SimpleNamespace(blob_type="BlockBlob", size=7)
+        mock_hook.check_for_blob.return_value = True
+        mock_hook.read_file.return_value = "old log"
+        io.hook = mock_hook
+
+        assert io.write("new log", self.remote_log_location) is True
+        mock_hook.append_block.assert_not_called()
+        mock_hook.load_string.assert_called_once_with(
+            "old log\nnew log", self.container_name, self.remote_log_location, overwrite=True
+        )
+
+    def test_write_append_blob_chunks_large_payload_and_rolls_over_at_block_limit(self, tmp_path):
+        from types import SimpleNamespace
+        from azure.core.exceptions import ResourceNotFoundError
+        from airflow.providers.microsoft.azure.log.wasb_task_handler import (
+            MAX_APPEND_BLOCK_BYTES,
+            MAX_APPEND_BLOCKS,
+        )
+
+        blobs: dict[str, bytearray] = {self.remote_log_location: bytearray(b"existing\n")}
+        block_counts: dict[str, int] = {self.remote_log_location: MAX_APPEND_BLOCKS}
+
+        class FakeRolloverHook:
+            def get_blob_properties(self, container, blob_name, **kwargs):
+                if blob_name not in blobs:
+                    raise ResourceNotFoundError("not found")
+                return SimpleNamespace(
+                    blob_type="AppendBlob",
+                    size=len(blobs[blob_name]),
+                    blob_committed_block_count=block_counts[blob_name],
+                )
+
+            def create_append_blob(self, container, blob_name, **kwargs):
+                blobs[blob_name] = bytearray()
+                block_counts[blob_name] = 0
+
+            def append_block(self, container, blob_name, data, append_position=None, **kwargs):
+                blobs[blob_name].extend(data)
+                block_counts[blob_name] += 1
+
+        io = WasbRemoteLogIO(
+            remote_base="remote/log/location",
+            base_log_folder=str(tmp_path),
+            delete_local_copy=False,
+            wasb_container=self.container_name,
+            write_mode="append_blob",
+        )
+        io.hook = FakeRolloverHook()
+
+        large_log = "x" * (MAX_APPEND_BLOCK_BYTES + 10)
+        assert io.write(large_log, self.remote_log_location) is True
+
+        rollover_key = "remote/log/location/1.part00001.log"
+        assert rollover_key in blobs
+        assert len(blobs[rollover_key]) == MAX_APPEND_BLOCK_BYTES + 10
+        assert block_counts[rollover_key] == 2
