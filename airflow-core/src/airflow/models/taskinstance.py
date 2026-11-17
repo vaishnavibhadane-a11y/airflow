@@ -271,7 +271,7 @@ def _recalculate_dagrun_queued_at_deadlines(
                 }
             )
             deadline_interval = decoded_alert.interval
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, ImportError):
             log.warning(
                 "Error while recalculating deadline %s for DagRun %s.%s, leaving it unchanged",
                 deadline.id,
