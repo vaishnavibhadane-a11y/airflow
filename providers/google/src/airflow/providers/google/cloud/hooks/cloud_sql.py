@@ -58,6 +58,10 @@ else:
     from airflow.models import Connection  # type: ignore[assignment,attr-defined,no-redef]
 
 from airflow.providers.common.compat.sdk import BaseHook
+from airflow.providers.google.cloud.hooks.constants import (
+    CLOUD_SQL_PROXY_V2,
+    SQL_PROXY_MAJOR_VERSION_ERROR,
+)
 from airflow.providers.google.cloud.hooks.secret_manager import (
     GoogleCloudSecretManagerHook,
 )
@@ -557,8 +561,8 @@ class CloudSqlProxyRunner(LoggingMixin):
         self.sql_proxy_version = sql_proxy_version
         self.sql_proxy_major_version = sql_proxy_major_version
         self.sql_proxy_use_tcp = sql_proxy_use_tcp
-        if self.sql_proxy_major_version not in (1, 2):
-            raise ValueError("sql_proxy_major_version must be either 1 or 2")
+        if self.sql_proxy_major_version not in (1, CLOUD_SQL_PROXY_V2):
+            raise ValueError(SQL_PROXY_MAJOR_VERSION_ERROR)
         self.download_sql_proxy_dir = None
         self.sql_proxy_process: Popen | None = None
         self.instance_specification = instance_specification
@@ -571,20 +575,32 @@ class CloudSqlProxyRunner(LoggingMixin):
         self.credentials_path = self.path_prefix + "_credentials.json"
         self._build_command_line_parameters()
 
-    def _build_command_line_parameters(self) -> None:
-        if self.sql_proxy_major_version == 2:
-            if not self.sql_proxy_use_tcp:
-                self.command_line_parameters.extend(["--unix-socket", self.cloud_sql_proxy_socket_directory])
-            self.command_line_parameters.append(self.instance_specification)
-            self.command_line_parameters.append("--auto-ip")
-            if self.sql_proxy_enable_iam_login:
-                self.command_line_parameters.append("--auto-iam-authn")
-        else:
-            self.command_line_parameters.extend(["-dir", self.cloud_sql_proxy_socket_directory])
-            self.command_line_parameters.extend(["-instances", self.instance_specification])
+    def _get_proxy_command_line_parameters(
+        self, v1_parameters: list[str], v2_parameters: list[str]
+    ) -> list[str]:
+        return v2_parameters if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2 else v1_parameters
 
-            if self.sql_proxy_enable_iam_login:
-                self.command_line_parameters.append("-enable_iam_login")
+    def _build_command_line_parameters(self) -> None:
+        v1_parameters = [
+            "-dir",
+            self.cloud_sql_proxy_socket_directory,
+            "-instances",
+            self.instance_specification,
+        ]
+
+        v2_parameters = []
+        if not self.sql_proxy_use_tcp:
+            v2_parameters.extend(["--unix-socket", self.cloud_sql_proxy_socket_directory])
+        v2_parameters.extend([self.instance_specification, "--auto-ip"])
+
+        self.command_line_parameters.extend(
+            self._get_proxy_command_line_parameters(v1_parameters, v2_parameters)
+        )
+
+        if self.sql_proxy_enable_iam_login:
+            self.command_line_parameters.extend(
+                self._get_proxy_command_line_parameters(["-enable_iam_login"], ["--auto-iam-authn"])
+            )
 
     @staticmethod
     def _is_os_64bit() -> bool:
@@ -625,7 +641,7 @@ class CloudSqlProxyRunner(LoggingMixin):
             processor = "amd64"
         elif processor == "aarch64":
             processor = "arm64"
-        if self.sql_proxy_major_version == 2:
+        if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2:
             if not self.sql_proxy_version:
                 raise ValueError(
                     "The sql_proxy_version must be specified to download Cloud SQL Auth Proxy v2"
@@ -655,7 +671,9 @@ class CloudSqlProxyRunner(LoggingMixin):
         key_path = get_field(extras, "key_path")
         keyfile_dict = get_field(extras, "keyfile_dict")
 
-        credential_flag = "--credentials-file" if self.sql_proxy_major_version == 2 else "-credential_file"
+        credential_flag = self._get_proxy_command_line_parameters(
+            ["-credential_file"], ["--credentials-file"]
+        )[0]
         if key_path:
             credential_params = [credential_flag, key_path]
         elif keyfile_dict:
@@ -678,7 +696,7 @@ class CloudSqlProxyRunner(LoggingMixin):
             credential_params = []
 
         if not self.instance_specification:
-            if self.sql_proxy_major_version == 2:
+            if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2:
                 raise ValueError("Cloud SQL Auth Proxy v2 does not support forwarding all instances.")
             project_id = get_field(extras, "project")
             if self.project_id:
@@ -713,12 +731,12 @@ class CloudSqlProxyRunner(LoggingMixin):
             command_to_run,
             stdin=PIPE,
             stdout=PIPE,
-            stderr=STDOUT if self.sql_proxy_major_version == 2 else PIPE,
+            stderr=STDOUT if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2 else PIPE,
         )
         self.log.info("The pid of cloud_sql_proxy: %s", self.sql_proxy_process.pid)
         output_stream = (
             self.sql_proxy_process.stdout
-            if self.sql_proxy_major_version == 2
+            if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2
             else self.sql_proxy_process.stderr
         )
         while True:
@@ -774,7 +792,7 @@ class CloudSqlProxyRunner(LoggingMixin):
         command_to_run.extend(["--version"])
         command_to_run.extend(self._get_credential_parameters())
         result = subprocess.check_output(command_to_run).decode("utf-8")
-        if self.sql_proxy_major_version == 2:
+        if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2:
             matched = re.search(r"cloud-sql-proxy version (.+)", result)
         else:
             matched = re.search(r"[Vv]ersion (.*?);", result)
@@ -1052,8 +1070,8 @@ class CloudSQLDatabaseHook(BaseHook):
             raise AirflowException(f"The {file_to_check} must be a readable file")
 
     def _validate_inputs(self) -> None:
-        if self.sql_proxy_major_version not in (1, 2):
-            raise ValueError("sql_proxy_major_version must be either 1 or 2")
+        if self.sql_proxy_major_version not in (1, CLOUD_SQL_PROXY_V2):
+            raise ValueError(SQL_PROXY_MAJOR_VERSION_ERROR)
         if self.project_id == "":
             raise AirflowException("The required extra 'project_id' is empty")
         if not self.location:
@@ -1213,7 +1231,7 @@ class CloudSQLDatabaseHook(BaseHook):
     def _get_sqlproxy_instance_specification(self) -> str:
         instance_specification = self._get_instance_socket_name()
         if self.sql_proxy_use_tcp:
-            if self.sql_proxy_major_version == 2:
+            if self.sql_proxy_major_version == CLOUD_SQL_PROXY_V2:
                 instance_specification += f"?port={self.sql_proxy_tcp_port}"
             else:
                 instance_specification += f"=tcp:{self.sql_proxy_tcp_port}"
