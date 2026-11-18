@@ -1625,6 +1625,49 @@ class TestSchedulerJob:
         assert [ti.key for ti in res] == [tis[1].key]
         session.rollback()
 
+    def test_find_executable_task_instances_order_asset_triggered_run_after(self, dag_maker):
+        """
+        Asset-triggered dagruns have no logical_date, so run_after is the tiebreaker.
+        The task of the dagrun with the earliest run_after should be executed first.
+        """
+        dag_id_1 = "SchedulerJobTest.test_find_executable_task_instances_order_asset_triggered-a"
+        dag_id_2 = "SchedulerJobTest.test_find_executable_task_instances_order_asset_triggered-b"
+        task_id = "task-a"
+        session = settings.Session()
+        with dag_maker(dag_id=dag_id_1, max_active_tasks=16, session=session):
+            EmptyOperator(task_id=task_id)
+        dr1 = dag_maker.create_dagrun(
+            run_id="asset_triggered_later",
+            run_type=DagRunType.ASSET_TRIGGERED,
+            logical_date=None,
+            run_after=DEFAULT_DATE + timedelta(hours=1),
+        )
+
+        with dag_maker(dag_id=dag_id_2, max_active_tasks=16, session=session):
+            EmptyOperator(task_id=task_id)
+        dr2 = dag_maker.create_dagrun(
+            run_id="asset_triggered_earlier",
+            run_type=DagRunType.ASSET_TRIGGERED,
+            logical_date=None,
+            run_after=DEFAULT_DATE,
+        )
+
+        dr1 = session.merge(dr1, load=False)
+
+        scheduler_job = Job()
+        self.job_runner = SchedulerJobRunner(job=scheduler_job)
+
+        tis = dr1.task_instances + dr2.task_instances
+        for ti in tis:
+            ti.state = State.SCHEDULED
+            session.merge(ti)
+        session.flush()
+
+        res = self.job_runner._executable_task_instances_to_queued(max_tis=1, session=session)
+        session.flush()
+        assert [ti.key for ti in res] == [tis[1].key]
+        session.rollback()    
+
     def test_find_executable_task_instances_order_priority(self, dag_maker):
         dag_id_1 = "SchedulerJobTest.test_find_executable_task_instances_order_priority-a"
         dag_id_2 = "SchedulerJobTest.test_find_executable_task_instances_order_priority-b"
