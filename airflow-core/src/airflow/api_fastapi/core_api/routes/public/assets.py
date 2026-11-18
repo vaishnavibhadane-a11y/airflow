@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, cast
 
 from fastapi import Depends, HTTPException, Query, status
-from sqlalchemy import and_, delete, exists, func, select
+from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import joinedload, subqueryload
 
@@ -33,7 +33,6 @@ from airflow.api_fastapi.common.db.common import SessionDep, paginated_select
 from airflow.api_fastapi.common.parameters import (
     BaseParam,
     FilterParam,
-    FilterOptionEnum,
     OptionalDateTimeQuery,
     QueryAssetAliasNamePatternSearch,
     QueryAssetAliasNamePrefixPatternSearch,
@@ -117,7 +116,32 @@ def _generate_queued_event_where_clause(
         where_clause.append(AssetDagRunQueue.target_dag_id.in_(permitted_dag_ids))
     return where_clause
 
+class AssetEventTypeFilter(BaseParam[list[AssetEventType]]):
+    """
+    Filter asset events by how they were created.
 
+    The type is not stored; it is derived from fields every event already carries. Task-produced
+    events have a source Dag, and events created through the REST API or by an asset watcher's
+    trigger are marked by a flag Airflow adds to their ``extra``.
+    """
+    def to_orm(self, select: Select) -> Select:
+        if not self.value:
+            return select
+        conditions = {
+            AssetEventType.SCHEDULER: AssetEvent.source_dag_id.is_not(None),
+            AssetEventType.MANUAL: AssetEvent.extra["from_rest_api"].as_boolean().is_(True),
+            AssetEventType.ASSET_WATCHER: AssetEvent.extra["from_trigger"].as_boolean().is_(True),
+        }
+        return select.where(or_(*(conditions[event_type] for event_type in self.value)))
+
+    @classmethod
+    def depends(cls, 
+                event_type: list[AssetEventType] = Query(
+                default_factory=list,
+                description="Filter by how the event was created: scheduler, manual or asset_watcher.",
+        ), ) -> AssetEventTypeFilter:
+        return cls().set_value(event_type)
+    
 class OnlyActiveFilter(BaseParam[bool]):
     """Filter on asset activeness."""
 
@@ -352,17 +376,7 @@ def get_asset_events(
     source_map_index: Annotated[
         FilterParam[int | None], Depends(filter_param_factory(AssetEvent.source_map_index, int | None))
     ],
-    event_type: Annotated[
-    FilterParam[list[AssetEventType] | None],
-        Depends(
-            filter_param_factory(
-                AssetEvent.event_type,
-                list[AssetEventType] | None,
-                FilterOptionEnum.IN,
-                description="Filter by how the event was created: scheduler, manual or asset_watcher.",
-            )
-        ),
-    ],
+    event_type: Annotated[AssetEventTypeFilter, Depends(AssetEventTypeFilter.depends)],
     name_pattern: QueryAssetNamePatternSearch,
     name_prefix_pattern: QueryAssetNamePrefixPatternSearch,
     timestamp_range: Annotated[RangeFilter, Depends(datetime_range_filter_factory("timestamp", AssetEvent))],

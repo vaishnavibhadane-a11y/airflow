@@ -26,7 +26,6 @@ import sqlalchemy as sa
 from sqlalchemy import (
     JSON,
     Column,
-    Enum,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -822,7 +821,6 @@ class AssetEvent(Base):
     :param source_map_index: the map_index of the TI which updated the asset
     :param timestamp: the time the event was logged
     :param partition_key: the key for the partition associated with event, if applicable
-    :param event_type: how the event was created; see :class:`AssetEventType`
 
     We use relationships instead of foreign keys so that asset events are not deleted even
     if the foreign key object is.
@@ -837,14 +835,6 @@ class AssetEvent(Base):
     source_map_index: Mapped[int | None] = mapped_column(Integer, nullable=True, server_default="-1")
     timestamp: Mapped[datetime] = mapped_column(UtcDateTime, default=timezone.utcnow, nullable=False)
     partition_key: Mapped[str | None] = mapped_column(StringID(), nullable=True)
-    event_type: Mapped[AssetEventType | None] = mapped_column(
-        Enum(
-            AssetEventType,
-            native_enum=False,
-            length=32,
-            values_callable=lambda enum_cls: [member.value for member in enum_cls],
-        ), nullable=True
-    )
 
     __tablename__ = "asset_event"
     __table_args__ = (
@@ -893,6 +883,23 @@ class AssetEvent(Base):
         lazy="select",
         uselist=False,
     )
+
+    @property
+    def event_type(self) -> AssetEventType | None:
+        """
+        How the event was created, derived from the fields Airflow already records.
+
+        Task-produced events carry a source Dag. Events created through the REST API or a trigger carry no source Dag, and are told apart by the flags 
+        Airflow adds to their ``extra``.
+        """
+        if self.source_dag_id is not None:
+            return AssetEventType.SCHEDULER
+        extra = self.extra or {}
+        if extra.get("from_rest_api") is True:
+            return AssetEventType.MANUAL
+        if extra.get("from_trigger") is True:
+            return AssetEventType.ASSET_WATCHER
+        return None
 
     @property
     def name(self) -> str:
