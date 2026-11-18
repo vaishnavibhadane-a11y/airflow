@@ -1135,7 +1135,7 @@ class TestXCOMOperations:
     def test_xcom_set_success(self, values):
         # Simulate a successful response from the server when setting an xcom
         def handle_request(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/xcoms/dag_id/run_id/task_id/key":
+            if request.url.path == "/xcoms/key":
                 assert json.loads(request.read()) == values
                 return httpx.Response(
                     status_code=201,
@@ -1156,10 +1156,7 @@ class TestXCOMOperations:
     def test_xcom_set_with_map_index(self):
         # Simulate a successful response from the server when setting an xcom with map_index passed
         def handle_request(request: httpx.Request) -> httpx.Response:
-            if (
-                request.url.path == "/xcoms/dag_id/run_id/task_id/key"
-                and request.url.params.get("map_index") == "2"
-            ):
+            if request.url.path == "/xcoms/key" and request.url.params.get("map_index") == "2":
                 assert json.loads(request.read()) == "value1"
                 return httpx.Response(
                     status_code=201,
@@ -1182,7 +1179,7 @@ class TestXCOMOperations:
         # Simulate a successful response from the server when setting an xcom with mapped_length
         def handle_request(request: httpx.Request) -> httpx.Response:
             if (
-                request.url.path == "/xcoms/dag_id/run_id/task_id/key"
+                request.url.path == "/xcoms/key"
                 and request.url.params.get("map_index") == "2"
                 and request.url.params.get("mapped_length") == "3"
             ):

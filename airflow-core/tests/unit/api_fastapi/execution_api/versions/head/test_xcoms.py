@@ -44,6 +44,13 @@ from tests_common.test_utils.config import conf_vars
 pytestmark = pytest.mark.db_test
 
 
+def _authenticate_as(exec_app, ti_id):
+    async def _auth(request: Request) -> TIToken:
+        return TIToken(id=ti_id, claims=TIClaims(scope="execution"))
+
+    exec_app.dependency_overrides[require_auth] = _auth
+
+
 @pytest.fixture(autouse=True)
 def reset_db():
     """Reset XCom entries."""
@@ -417,7 +424,7 @@ class TestXComsSetEndpoint:
             (None, None),
         ],
     )
-    def test_xcom_set(self, client, create_task_instance, session, value, expected_value):
+    def test_xcom_set(self, client, exec_app, create_task_instance, session, value, expected_value):
         """
         Test that XCom value is set correctly. The request body can be either:
         - a JSON string (e.g. '"value"', '{"k":"v"}', '[1]'), which is stored as-is (a string) in the DB
@@ -428,9 +435,10 @@ class TestXComsSetEndpoint:
         """
         ti = create_task_instance()
         session.commit()
+        _authenticate_as(exec_app, ti.id)
         value = serialize(value)
         response = client.post(
-            f"/execution/xcoms/{ti.dag_id}/{ti.run_id}/{ti.task_id}/xcom_1",
+            "/execution/xcoms/xcom_1",
             json=value,
         )
 
@@ -449,6 +457,23 @@ class TestXComsSetEndpoint:
             select(TaskMap).where(TaskMap.task_id == ti.task_id, TaskMap.dag_id == ti.dag_id)
         ).one_or_none()
         assert task_map is None, "Should not be mapped"
+
+    def test_xcom_set_task_instance_not_found(self, client, exec_app):
+        ti_id = uuid4()
+        _authenticate_as(exec_app, ti_id)
+
+        response = client.post(
+            "/execution/xcoms/xcom_1",
+            json='"value"',
+        )
+
+        assert response.status_code == 404
+        assert response.json() == {
+            "detail": {
+                "reason": "not_found",
+                "message": f"TaskInstance with id '{ti_id}' not found",
+            }
+        }
 
     @pytest.mark.parametrize(
         ("orig_value", "ser_value", "deser_value"),
@@ -471,7 +496,9 @@ class TestXComsSetEndpoint:
             ),
         ],
     )
-    def test_xcom_round_trip(self, client, create_task_instance, session, orig_value, ser_value, deser_value):
+    def test_xcom_round_trip(
+        self, client, exec_app, create_task_instance, session, orig_value, ser_value, deser_value
+    ):
         """
         Test that deserialization works when XCom values are stored directly in the DB with API Server.
 
@@ -485,6 +512,7 @@ class TestXComsSetEndpoint:
 
         ti = create_task_instance()
         session.commit()
+        _authenticate_as(exec_app, ti.id)
 
         # Serialize the value to simulate the client SDK
         value = serialize(orig_value)
@@ -493,7 +521,7 @@ class TestXComsSetEndpoint:
         assert value == ser_value
 
         response = client.post(
-            f"/execution/xcoms/{ti.dag_id}/{ti.run_id}/{ti.task_id}/xcom_1",
+            "/execution/xcoms/xcom_1",
             json=value,
         )
 
@@ -514,14 +542,15 @@ class TestXComsSetEndpoint:
         # Ensure that the deserialized value on the client side is the same as the original value
         assert deserialize(deserialized_value) == orig_value
 
-    def test_xcom_set_mapped(self, client, create_task_instance, session):
+    def test_xcom_set_mapped(self, client, exec_app, create_task_instance, session):
         ti = create_task_instance()
         session.commit()
+        _authenticate_as(exec_app, ti.id)
 
         value = serialize("value1")
 
         response = client.post(
-            f"/execution/xcoms/{ti.dag_id}/{ti.run_id}/{ti.task_id}/xcom_1",
+            "/execution/xcoms/xcom_1",
             params={"map_index": -1, "mapped_length": 3},
             json=value,
         )
@@ -556,7 +585,7 @@ class TestXComsSetEndpoint:
         ],
     )
     def test_xcom_set_downstream_of_mapped(
-        self, client, create_task_instance, session, length, expected_status
+        self, client, exec_app, create_task_instance, session, length, expected_status
     ):
         """
         Test that XCom value is set correctly. The value is passed as a JSON string in the request body.
@@ -565,9 +594,10 @@ class TestXComsSetEndpoint:
         """
         ti = create_task_instance()
         session.commit()
+        _authenticate_as(exec_app, ti.id)
 
         response = client.post(
-            f"/execution/xcoms/{ti.dag_id}/{ti.run_id}/{ti.task_id}/xcom_1",
+            "/execution/xcoms/xcom_1",
             json='"valid json"',
             params={"mapped_length": length},
         )
@@ -579,22 +609,6 @@ class TestXComsSetEndpoint:
             ).one_or_none()
             assert task_map.length == length
 
-    @pytest.mark.usefixtures("access_denied")
-    def test_xcom_access_denied(self, client, caplog):
-        with caplog.at_level(logging.DEBUG):
-            response = client.post(
-                "/execution/xcoms/dag/runid/task/xcom_perms",
-                json='"value1"',
-            )
-
-        assert response.status_code == 403
-        assert response.json() == {
-            "detail": {
-                "reason": "access_denied",
-            }
-        }
-        assert any(msg.startswith("Checking write XCom access") for msg in caplog.messages)
-
     @pytest.mark.parametrize(
         ("value", "expected_value"),
         [
@@ -604,7 +618,7 @@ class TestXComsSetEndpoint:
             ('["value1"]', '["value1"]'),
         ],
     )
-    def test_xcom_roundtrip(self, client, create_task_instance, session, value, expected_value):
+    def test_xcom_roundtrip(self, client, exec_app, create_task_instance, session, value, expected_value):
         """
         Test that XCom value is set and retrieved correctly using API.
 
@@ -617,8 +631,9 @@ class TestXComsSetEndpoint:
 
         value = serialize(value)
         session.commit()
+        _authenticate_as(exec_app, ti.id)
         client.post(
-            f"/execution/xcoms/{ti.dag_id}/{ti.run_id}/{ti.task_id}/test_xcom_roundtrip",
+            "/execution/xcoms/test_xcom_roundtrip",
             json=value,
         )
 
@@ -636,13 +651,14 @@ class TestXComsSetEndpoint:
         assert response.status_code == 200
         assert XComResponse.model_validate_json(response.read()).value == expected_value
 
-    def test_xcom_dag_result(self, client, create_task_instance, session):
+    def test_xcom_dag_result(self, client, exec_app, create_task_instance, session):
         """
         Test that the dag_result flag propagates to XComModel.
         """
         ti = create_task_instance()
+        _authenticate_as(exec_app, ti.id)
         client.post(
-            f"/execution/xcoms/{ti.dag_id}/{ti.run_id}/{ti.task_id}/return_value",
+            "/execution/xcoms/return_value",
             params={"dag_result": True},
             json=123,
         )
@@ -742,13 +758,6 @@ class TestXComTeamAccess:
         session.commit()
 
     @staticmethod
-    def _authenticate_as(exec_app, ti_id):
-        async def _auth(request: Request) -> TIToken:
-            return TIToken(id=ti_id, claims=TIClaims(scope="execution"))
-
-        exec_app.dependency_overrides[require_auth] = _auth
-
-    @staticmethod
     def _url(dag_id, key="k"):
         return f"/execution/xcoms/{dag_id}/run1/task/{key}"
 
@@ -758,7 +767,7 @@ class TestXComTeamAccess:
         target_dag = f"tgt_{uuid4().hex}"
         target_dr, _ = self._make_dag(session, dag_maker, target_dag, "team_b")
         self._insert_xcom(session, target_dr, target_dag)
-        self._authenticate_as(exec_app, requester_ti.id)
+        _authenticate_as(exec_app, requester_ti.id)
 
         with conf_vars({("core", "multi_team"): "False"}):
             response = client.get(self._url(target_dag))
@@ -771,11 +780,11 @@ class TestXComTeamAccess:
         dag_id = f"dag_{uuid4().hex}"
         dag_run, ti = self._make_dag(session, dag_maker, dag_id, "team_a")
         self._insert_xcom(session, dag_run, dag_id, key="existing", value="v")
-        self._authenticate_as(exec_app, ti.id)
+        _authenticate_as(exec_app, ti.id)
 
         with conf_vars({("core", "multi_team"): "True"}):
             read = client.get(self._url(dag_id, key="existing"))
-            write = client.post(self._url(dag_id, key="newkey"), json="w")
+            write = client.post("/execution/xcoms/newkey", json="w")
             delete_ = client.delete(self._url(dag_id, key="existing"))
 
         assert read.status_code == 200, read.json()
@@ -789,7 +798,7 @@ class TestXComTeamAccess:
         target_dag = f"tgt_{uuid4().hex}"
         target_dr, _ = self._make_dag(session, dag_maker, target_dag, "team_a")
         self._insert_xcom(session, target_dr, target_dag)
-        self._authenticate_as(exec_app, requester_ti.id)
+        _authenticate_as(exec_app, requester_ti.id)
 
         with conf_vars({("core", "multi_team"): "True"}):
             response = client.get(self._url(target_dag))
@@ -797,13 +806,13 @@ class TestXComTeamAccess:
         assert response.status_code == 200, response.json()
         assert response.json() == {"key": "k", "value": "v"}
 
-    @pytest.mark.parametrize("method", ["get", "post", "delete"])
+    @pytest.mark.parametrize("method", ["get", "delete"])
     def test_cross_team_access_forbidden(self, client, exec_app, session, dag_maker, method):
         """A task cannot read, write, or delete another team's XCom."""
         _, requester_ti = self._make_dag(session, dag_maker, f"req_{uuid4().hex}", "team_a")
         target_dag = f"tgt_{uuid4().hex}"
         self._make_dag(session, dag_maker, target_dag, "team_b")
-        self._authenticate_as(exec_app, requester_ti.id)
+        _authenticate_as(exec_app, requester_ti.id)
 
         kwargs = {"json": "v"} if method == "post" else {}
         with conf_vars({("core", "multi_team"): "True"}):
@@ -818,16 +827,32 @@ class TestXComTeamAccess:
         global_dag = f"global_{uuid4().hex}"
         global_dr, _ = self._make_dag(session, dag_maker, global_dag, None)
         self._insert_xcom(session, global_dr, global_dag, key="k", value="v")
-        self._authenticate_as(exec_app, requester_ti.id)
+        _authenticate_as(exec_app, requester_ti.id)
 
         with conf_vars({("core", "multi_team"): "True"}):
             read = client.get(self._url(global_dag, key="k"))
-            write = client.post(self._url(global_dag, key="k2"), json="w")
+            write = client.post("/execution/xcoms/k2", json="w")
             delete_ = client.delete(self._url(global_dag, key="k"))
 
         assert read.status_code == 200, read.json()
-        assert write.status_code == 403, write.json()
+        assert write.status_code == 201, write.json()
         assert delete_.status_code == 403, delete_.json()
+        requester_xcom = session.scalar(
+            select(XComModel).where(
+                XComModel.dag_id == requester_ti.dag_id,
+                XComModel.task_id == requester_ti.task_id,
+                XComModel.key == "k2",
+            )
+        )
+        assert requester_xcom is not None
+
+        global_xcom = session.scalar(
+            select(XComModel).where(
+                XComModel.dag_id == global_dag,
+                XComModel.key == "k2",
+            )
+        )
+        assert global_xcom is None
 
     def test_teamless_requester_scoping(self, client, session, dag_maker):
         """A teamless requester (default token) reaches global dags but not team dags."""
