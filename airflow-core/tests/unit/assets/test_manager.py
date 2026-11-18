@@ -34,9 +34,9 @@ from airflow._shared.timezones import timezone
 from airflow.assets.manager import AssetManager
 from airflow.models.asset import (
     AssetAliasModel,
-    AssetEventType,
     AssetDagRunQueue,
     AssetEvent,
+    AssetEventType,
     AssetModel,
     AssetPartitionDagRun,
     DagScheduleAssetAliasReference,
@@ -569,15 +569,19 @@ class TestAssetManager:
         ("kwargs", "expected"),
         [
             pytest.param(
-                {"source_is_api": True, "api_user_teams": set()}, AssetEventType.MANUAL, id="manual"
+                {"extra": {"from_rest_api": True}, "source_is_api": True, "api_user_teams": set()},
+                AssetEventType.MANUAL,
+                id="manual",
             ),
             pytest.param(
-                {"event_type": AssetEventType.ASSET_WATCHER}, AssetEventType.ASSET_WATCHER, id="watcher"
+                {"extra": {"from_trigger": True, "payload": "x"}},
+                AssetEventType.ASSET_WATCHER,
+                id="watcher",
             ),
             pytest.param({}, None, id="unspecified"),
         ],
     )
-    def test_register_asset_change_sets_event_type(self, session, kwargs, expected):
+    def test_register_asset_change_event_type_is_derived(self, session, kwargs, expected):
         asset = Asset(uri="test://asset1", name="test_asset_uri", group="asset")
         session.add(AssetModel(uri="test://asset1/", name="test_asset_uri", group="asset"))
         session.flush()
@@ -585,9 +589,9 @@ class TestAssetManager:
         event = AssetManager().register_asset_change(asset=asset, session=session, **kwargs)
 
         assert event is not None
-        assert event.event_type == (expected.value if expected else None)
+        assert event.event_type == expected
 
-    def test_register_asset_change_from_task_sets_scheduler_event_type(self, session, dag_maker):
+    def test_register_asset_change_from_task_is_scheduler_event(self, session, dag_maker):
         asset = Asset(uri="test://asset1", name="test_asset_uri", group="asset")
         with dag_maker(dag_id="producer", session=session):
             EmptyOperator(task_id="produce", outlets=[asset])
@@ -596,7 +600,7 @@ class TestAssetManager:
         event = AssetManager().register_asset_change(task_instance=ti, asset=asset, session=session)
 
         assert event is not None
-        assert event.event_type == AssetEventType.SCHEDULER.value
+        assert event.event_type == AssetEventType.SCHEDULER
         assert event.source_dag_id == "producer"
 
     @pytest.mark.usefixtures("testing_dag_bundle")

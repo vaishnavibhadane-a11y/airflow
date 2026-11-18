@@ -34,7 +34,6 @@ from airflow.models.asset import (
     AssetAliasModel,
     AssetDagRunQueue,
     AssetEvent,
-    AssetEventType,
     AssetModel,
     AssetWatcherModel,
     DagScheduleAssetReference,
@@ -980,17 +979,17 @@ class TestGetAssetEventsPerDagScoping(TestAssets):
     )
     def test_filter_by_event_type(self, test_client, session, event_types, expected):
         assets = _create_assets(session)
-        for index, event_type in enumerate(
-            (AssetEventType.SCHEDULER, AssetEventType.MANUAL, AssetEventType.ASSET_WATCHER, None)
-        ):
-            session.add(
-                AssetEvent(
-                    asset_id=assets[0].id,
-                    source_dag_id="source_dag_id" if event_type is AssetEventType.SCHEDULER else None,
-                    event_type=event_type.value if event_type else None,
-                    timestamp=DEFAULT_DATE + timedelta(seconds=index),
-                )
-            )
+        # The type is derived from what each kind of event already carries: a source Dag for
+        # task-produced events, and a flag in ``extra`` for API and asset watcher events.
+        events = [
+            AssetEvent(asset_id=assets[0].id, source_dag_id="source_dag_id", extra={"k": "v"}),
+            AssetEvent(asset_id=assets[0].id, extra={"from_rest_api": True}),
+            AssetEvent(asset_id=assets[0].id, extra={"from_trigger": True, "payload": "x"}),
+            AssetEvent(asset_id=assets[0].id, extra={}),
+        ]
+        for index, event in enumerate(events):
+            event.timestamp = DEFAULT_DATE + timedelta(seconds=index)
+        session.add_all(events)
         session.commit()
 
         response = test_client.get(
@@ -1053,7 +1052,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
-                    "event_type": None,
+                    "event_type": "scheduler",
                 },
                 {
                     "id": 2,
@@ -1084,7 +1083,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
-                    "event_type": None,
+                    "event_type": "scheduler",
                 },
             ],
             "total_entries": 2,
@@ -1273,7 +1272,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
-                    "event_type": None,
+                    "event_type": "scheduler",
                 },
                 {
                     "id": 2,
@@ -1304,7 +1303,7 @@ class TestGetAssetEvents(TestAssets):
                     ],
                     "timestamp": from_datetime_to_zulu_without_ms(DEFAULT_DATE),
                     "partition_key": None,
-                    "event_type": None,
+                    "event_type": "scheduler",
                 },
             ],
             "total_entries": 2,

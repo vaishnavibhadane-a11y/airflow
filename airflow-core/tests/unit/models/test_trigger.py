@@ -32,7 +32,7 @@ from airflow._shared.timezones import timezone
 from airflow.jobs.job import Job
 from airflow.jobs.triggerer_job_runner import TriggererJobRunner
 from airflow.models import TaskInstance, Trigger
-from airflow.models.asset import AssetEvent, AssetModel, AssetWatcherModel, AssetEventType
+from airflow.models.asset import AssetEvent, AssetEventType, AssetModel, AssetWatcherModel
 from airflow.models.callback import Callback, TriggererCallback
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.models.trigger import handle_event_submit
@@ -232,7 +232,7 @@ def test_submit_event(mock_callback_handle_event, session, create_task_instance)
     )
     asset_event = session.scalar(select(AssetEvent).where(AssetEvent.asset_id == asset.id))
     assert asset_event.extra == {"from_trigger": True, "payload": payload}
-    assert asset_event.event_type == AssetEventType.ASSET_WATCHER.value
+    assert asset_event.event_type == AssetEventType.ASSET_WATCHER
 
     # Check that the callback's handle_event was called
     mock_callback_handle_event.assert_called_once_with(event, session)
