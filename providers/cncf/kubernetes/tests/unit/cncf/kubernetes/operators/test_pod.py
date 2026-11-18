@@ -28,6 +28,7 @@ import pendulum
 import pytest
 import tenacity
 import time_machine
+_POD_PREEMPTION_MAX_ATTEMPTS = 3
 from kubernetes.client import ApiClient, V1Pod, V1PodSecurityContext, V1PodStatus, models as k8s
 from kubernetes.client.exceptions import ApiException
 
@@ -1228,6 +1229,82 @@ class TestKubernetesPodOperator:
             k.execute(context=context)
 
         await_init_mock.assert_not_called()
+
+    def _pod_with_base_state(self, phase: str, *, running: bool = False, terminated: bool = False) -> k8s.V1Pod:
+        state = k8s.V1ContainerState()
+        if running:
+            state.running = k8s.V1ContainerStateRunning()
+        if terminated:
+            state.terminated = k8s.V1ContainerStateTerminated(exit_code=0)
+        return k8s.V1Pod(
+            metadata=k8s.V1ObjectMeta(name="fresh-squeeze", namespace="default"),
+            spec=k8s.V1PodSpec(containers=[k8s.V1Container(name="base", image="img")]),
+            status=k8s.V1PodStatus(
+                phase=phase,
+                container_statuses=[
+                    k8s.V1ContainerStatus(
+                        name="base",
+                        image="img",
+                        image_id="img",
+                        ready=False,
+                        restart_count=0,
+                        state=state,
+                    )
+                ],
+            ),
+        )
+
+    @patch(f"{POD_MANAGER_MODULE}.asyncio.sleep", new_callable=mock.AsyncMock)
+    @patch(f"{POD_MANAGER_CLASS}.read_pod")
+    @patch(f"{KPO_MODULE}.KubernetesPodOperator.find_pod", return_value=None)
+    def test_execute_relaunches_when_pod_404s_before_start(self, find_pod_mock, read_pod_mock, sleep_mock):
+        self.await_pod_patch.stop()
+        self.watch_pod_events_mock.side_effect = mock.AsyncMock()
+        running = self._pod_with_base_state(PodPhase.RUNNING)
+        finished = self._pod_with_base_state(PodPhase.SUCCEEDED, terminated=True)
+        responses: list[k8s.V1Pod | ApiException] = [ApiException(status=404), running, finished]
+
+        def _read(pod):
+            if responses:
+                item = responses.pop(0)
+                if isinstance(item, ApiException):
+                    raise item
+                return item
+            return finished
+
+        read_pod_mock.side_effect = _read
+        k = KubernetesPodOperator(task_id="task", name="fresh-squeeze", get_logs=False, retries=0)
+        context = create_context(k)
+        context["ti"].xcom_push = MagicMock()
+        self.await_pod_mock.return_value = finished
+
+        k.execute(context=context)
+
+        assert self.create_mock.call_count == 2
+        find_pod_mock.assert_called()
+        sleep_mock.assert_not_called()
+
+    @patch(f"{POD_MANAGER_MODULE}.asyncio.sleep", new_callable=mock.AsyncMock)
+    @patch(f"{POD_MANAGER_CLASS}.read_pod")
+    @patch(f"{KPO_MODULE}.KubernetesPodOperator.find_pod", return_value=None)
+    def test_execute_does_not_relaunch_when_started_pod_404s(self, find_pod_mock, read_pod_mock, sleep_mock):
+        self.await_pod_patch.stop()
+        self.watch_pod_events_mock.side_effect = mock.AsyncMock()
+        read_pod_mock.side_effect = [
+            self._pod_with_base_state(PodPhase.PENDING, running=True),
+            ApiException(status=404),
+        ]
+        k = KubernetesPodOperator(task_id="task", name="fresh-squeeze", get_logs=False, retries=0)
+        context = create_context(k)
+        context["ti"].xcom_push = MagicMock()
+
+        with pytest.raises(ApiException) as raised:
+            k.execute(context=context)
+
+        assert str(raised.value.status) == "404"
+        assert self.create_mock.call_count == 1
+        find_pod_mock.assert_called()
+        sleep_mock.assert_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("should_fail", [True, False])
@@ -3624,9 +3701,9 @@ class TestKubernetesPodOperatorAsync:
     @patch(POD_MANAGER_CLASS)
     @patch(HOOK_CLASS)
     def test_async_trigger_reentry_returns_when_pod_gcd_on_success(self, mocked_hook, mock_manager):
-        """Pod GC'd between trigger firing and reentry should not fail a successful task."""
+        """Pod GC'd between trigger firing and reentry should not fail a successful task (no XCom)."""
         mocked_hook.return_value.get_pod.side_effect = ApiException(status=404, reason="Not Found")
-        k = KubernetesPodOperator(task_id="task", deferrable=True)
+        k = KubernetesPodOperator(task_id="task", deferrable=True, do_xcom_push=False)
         context = create_context(k)
         context["ti"] = MagicMock()
 
@@ -3644,6 +3721,33 @@ class TestKubernetesPodOperatorAsync:
         assert result is None
         # await_pod_completion in _clean must not be called with self.pod=None
         mock_manager.return_value.await_pod_completion.assert_not_called()
+
+    @patch(POD_MANAGER_CLASS)
+    @patch(HOOK_CLASS)
+    def test_async_trigger_reentry_raises_pod_not_found_on_success_when_xcom_push(
+        self, mocked_hook, mock_manager
+    ):
+        """Pod GC'd before reentry with do_xcom_push=True must not silently succeed (issue #73117).
+
+        The XCom sidecar died with the pod, so returning success would leave the task
+        SUCCESS with no return_value XCom, unrecoverably breaking downstream tasks.
+        Raising lets the task fail/retry so a fresh pod reproduces the result.
+        """
+        mocked_hook.return_value.get_pod.side_effect = ApiException(status=404, reason="Not Found")
+        k = KubernetesPodOperator(task_id="task", deferrable=True, do_xcom_push=True)
+        context = create_context(k)
+        context["ti"] = MagicMock()
+
+        with pytest.raises(PodNotFoundException, match="not found after resuming from deferral"):
+            k.trigger_reentry(
+                context=context,
+                event={
+                    "status": "success",
+                    "message": TEST_SUCCESS_MESSAGE,
+                    "name": TEST_NAME,
+                    "namespace": TEST_NAMESPACE,
+                },
+            )
 
     @patch(POD_MANAGER_CLASS)
     @patch(HOOK_CLASS)
@@ -3915,4 +4019,40 @@ def test_read_pod_events(mock_log, mock_pod_manager):
         "Pod Event: %s - %s",
         mock_event_error.reason,
         mock_event_error.message,
+    )
+
+
+def test_reproduce_init_container_logs_deferrable_bug():
+    """Verify that KubernetesPodOperator passes init_container_logs to KubernetesPodTrigger."""
+    op = KubernetesPodOperator(
+        task_id="test_reproduce_task",
+        name="test-pod",
+        image="alpine",
+        base_container_name="base",
+        init_container_logs=True,
+        deferrable=True,
+    )
+
+    # Set up a dummy Pod so that the defer method can execute
+    op.pod = MagicMock()
+    op.pod.metadata.name = "test-pod"
+    op.pod.metadata.namespace = "default"
+
+    container_mock = MagicMock()
+    container_mock.name = "base"
+    op.pod.status.container_statuses = [container_mock]
+
+    # The defer call should occur and TaskDeferred should be raised
+    with pytest.raises(TaskDeferred) as exc_info:
+        op.invoke_defer_method()
+
+    trigger = exc_info.value.trigger
+
+    # BUG REPRODUCTION ASSERTION:
+    # The trigger is expected to be missing the init_container_logs attribute
+    assert hasattr(trigger, "init_container_logs"), (
+        "BUG CONFIRMED: KubernetesPodTrigger is missing 'init_container_logs'!"
+    )
+    assert trigger.init_container_logs is True, (
+        f"Expected init_container_logs=True, got {trigger.init_container_logs}"
     )
