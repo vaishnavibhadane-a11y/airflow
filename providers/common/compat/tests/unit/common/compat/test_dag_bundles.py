@@ -16,15 +16,16 @@
 # under the License.
 from __future__ import annotations
 
-import os
 import shutil
 import tarfile
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from airflow.providers.common.compat.dag_bundles import stage_bundle_from_archive
+from airflow.providers.common.compat.dag_bundles import _replace_directory, stage_bundle_from_archive
 
 
 def _build_archive(archive_path: Path, files: dict[str, str]) -> None:
@@ -82,15 +83,22 @@ def test_stage_bundle_from_archive_skips_matching_version(tmp_path):
     download_archive.assert_called_once()
 
 
-def test_stage_bundle_from_archive_rejects_path_traversal_and_preserves_destination(tmp_path):
+@pytest.mark.parametrize(
+    "member_name", ["../outside.py", "../../outside.py", "nested/../../../outside.py", "absolute"]
+)
+def test_stage_bundle_from_archive_rejects_path_traversal_and_preserves_destination(tmp_path, member_name):
     archive_path = tmp_path / "bundle.tar.gz"
     destination = tmp_path / "bundle"
     destination.mkdir()
     (destination / "dag.py").write_text("existing")
-    source_file = tmp_path / "source.py"
-    source_file.write_text("unsafe")
+    outside = tmp_path / "outside.py"
+    outside.write_text("unchanged")
+    if member_name == "absolute":
+        member_name = str(outside)
     with tarfile.open(archive_path, mode="w:gz") as archive:
-        archive.add(source_file, arcname="../outside.py")
+        member = tarfile.TarInfo(member_name)
+        member.size = 6
+        archive.addfile(member, BytesIO(b"unsafe"))
 
     with pytest.raises(ValueError, match="escapes the destination directory"):
         stage_bundle_from_archive(
@@ -100,28 +108,67 @@ def test_stage_bundle_from_archive_rejects_path_traversal_and_preserves_destinat
         )
 
     assert (destination / "dag.py").read_text() == "existing"
-    assert not (tmp_path / "outside.py").exists()
+    assert outside.read_text() == "unchanged"
 
 
-def test_stage_bundle_from_archive_restores_destination_when_swap_fails(tmp_path):
+@patch(
+    "airflow.providers.common.compat.dag_bundles._replace_directory",
+    autospec=True,
+    side_effect=OSError("replacement failed"),
+)
+def test_stage_bundle_from_archive_restores_destination_when_swap_fails(mock_replace, tmp_path):
     archive_path = tmp_path / "bundle.tar.gz"
     destination = tmp_path / "bundle"
     destination.mkdir()
     (destination / "dag.py").write_text("existing")
     _build_archive(archive_path, {"dag.py": "replacement"})
-    real_replace = os.replace
+    with pytest.raises(OSError, match="replacement failed"):
+        stage_bundle_from_archive(
+            archive_version="archive-v2",
+            destination=destination,
+            download_archive=lambda target: shutil.copy(archive_path, target),
+        )
 
-    def fail_replacement(source: Path, target: Path) -> None:
-        if Path(source).name == "bundle" and Path(target) == destination:
-            raise OSError("replacement failed")
-        real_replace(source, target)
+    assert (destination / "dag.py").read_text() == "existing"
 
-    with patch("airflow.providers.common.compat.dag_bundles.os.replace", side_effect=fail_replacement):
-        with pytest.raises(OSError, match="replacement failed"):
-            stage_bundle_from_archive(
-                archive_version="archive-v2",
-                destination=destination,
-                download_archive=lambda target: shutil.copy(archive_path, target),
-            )
 
+@patch(
+    "airflow.providers.common.compat.dag_bundles.shutil.rmtree",
+    autospec=True,
+    side_effect=PermissionError("cleanup failed"),
+)
+def test_cleanup_failure_does_not_fail_published_bundle(mock_cleanup, tmp_path):
+    archive_path = tmp_path / "bundle.tar.gz"
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    (destination / "old.py").write_text("old")
+    _build_archive(archive_path, {"dag.py": "new"})
+    assert stage_bundle_from_archive(
+        archive_version="v2",
+        destination=destination,
+        download_archive=lambda target: shutil.copy(archive_path, target),
+    )
+    assert (destination / "dag.py").read_text() == "new"
+    assert not (destination / "old.py").exists()
+
+
+@patch("airflow.providers.common.compat.dag_bundles.ctypes.CDLL", autospec=True)
+def test_exchange_unavailable_preserves_destination(load_library, tmp_path):
+    load_library.return_value = SimpleNamespace()
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    (destination / "dag.py").write_text("existing")
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    with pytest.raises(OSError, match="not supported"):
+        _replace_directory(destination=destination, replacement=replacement)
+    assert (destination / "dag.py").read_text() == "existing"
+
+
+def test_exchange_error_preserves_destination(tmp_path):
+    destination = tmp_path / "bundle"
+    destination.mkdir()
+    (destination / "dag.py").write_text("existing")
+    with pytest.raises(FileNotFoundError):
+        _replace_directory(destination=destination, replacement=tmp_path / "missing")
     assert (destination / "dag.py").read_text() == "existing"

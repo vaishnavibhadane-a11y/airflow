@@ -16,6 +16,9 @@
 # under the License.
 from __future__ import annotations
 
+import ctypes
+import errno
+import logging
 import os
 import shutil
 import tarfile
@@ -24,6 +27,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 _ARCHIVE_VERSION_FILE = ".airflow_archive_version"
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+log = logging.getLogger(__name__)
 
 
 def stage_bundle_from_archive(
@@ -37,9 +43,8 @@ def stage_bundle_from_archive(
         return False
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=f".{destination.name}.staging-", dir=destination.parent
-    ) as temp_dir:
+    temp_dir = tempfile.mkdtemp(prefix=f".{destination.name}.staging-", dir=destination.parent)
+    try:
         staging_dir = Path(temp_dir)
         archive_path = staging_dir / "bundle.tar.gz"
         extracted_dir = staging_dir / "bundle"
@@ -48,9 +53,12 @@ def stage_bundle_from_archive(
         download_archive(archive_path)
         _extract_archive(archive_path, extracted_dir)
         (extracted_dir / _ARCHIVE_VERSION_FILE).write_text(archive_version)
-        _replace_directory(
-            destination=destination, replacement=extracted_dir, backup=staging_dir / "previous"
-        )
+        _replace_directory(destination=destination, replacement=extracted_dir)
+    finally:
+        try:
+            shutil.rmtree(temp_dir)
+        except OSError:
+            log.warning("Unable to clean bundle staging directory %s", temp_dir, exc_info=True)
     return True
 
 
@@ -66,22 +74,28 @@ def _extract_archive(archive_path: Path, destination: Path) -> None:
     with tarfile.open(archive_path, mode="r:gz") as archive:
         for member in archive:
             target = destination / member.name
-            if not target.resolve().is_relative_to(destination_resolved):
+            if Path(member.name).is_absolute() or not target.resolve().is_relative_to(destination_resolved):
                 raise ValueError(f"Archive member {member.name!r} escapes the destination directory.")
             if not member.isfile() and not member.isdir():
                 raise ValueError(f"Archive member {member.name!r} is not a regular file or directory.")
             archive.extract(member, destination)
 
 
-def _replace_directory(*, destination: Path, replacement: Path, backup: Path) -> None:
-    destination_exists = destination.exists()
-    if destination_exists:
-        os.replace(destination, backup)
-    try:
+def _replace_directory(*, destination: Path, replacement: Path) -> None:
+    if not destination.exists():
         os.replace(replacement, destination)
-    except OSError:
-        if destination_exists and backup.exists():
-            os.replace(backup, destination)
-        raise
-    if backup.exists():
-        shutil.rmtree(backup)
+        return
+
+    # Exchange keeps the destination visible even when it is a non-empty directory.
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = getattr(libc, "renameat2", None)
+    if exchange is None:
+        raise OSError(errno.ENOTSUP, "Atomic directory exchange is not supported")
+    exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    exchange.restype = ctypes.c_int
+    if (
+        exchange(_AT_FDCWD, os.fsencode(replacement), _AT_FDCWD, os.fsencode(destination), _RENAME_EXCHANGE)
+        != 0
+    ):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))

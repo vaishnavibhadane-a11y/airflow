@@ -37,8 +37,8 @@ class S3DagBundle(BaseDagBundle):
     :param aws_conn_id: Airflow connection ID for AWS.  Defaults to AwsBaseHook.default_conn_name.
     :param bucket_name: The name of the S3 bucket containing the Dag files.
     :param prefix: Optional subdirectory within the S3 bucket where the Dags are stored.
-    :param archive_key: Optional key of a ``.tar.gz`` archive containing the Dags. Mutually exclusive with
-        ``prefix``.
+    :param archive_key: Optional key of a ``.tar.gz`` archive containing the Dags. If staging fails,
+        synchronise individual files from ``prefix`` instead.
     """
 
     supports_versioning = False
@@ -57,8 +57,6 @@ class S3DagBundle(BaseDagBundle):
         self.bucket_name = bucket_name
         self.prefix = prefix
         self.archive_key = archive_key
-        if self.prefix and self.archive_key:
-            raise ValueError("Only one of prefix or archive_key can be configured.")
         # Local path where S3 Dags are downloaded
         self.s3_dags_dir: Path = self.base_dir
 
@@ -85,12 +83,7 @@ class S3DagBundle(BaseDagBundle):
             if not self.s3_hook.check_for_bucket(bucket_name=self.bucket_name):
                 raise AirflowException(f"S3 bucket '{self.bucket_name}' does not exist.")
 
-            if self.archive_key:
-                if self.s3_hook.head_object(key=self.archive_key, bucket_name=self.bucket_name) is None:
-                    raise AirflowNotFoundException(
-                        f"S3 archive 's3://{self.bucket_name}/{self.archive_key}' does not exist."
-                    )
-            elif self.prefix:
+            if self.prefix and not self.archive_key:
                 # don't check when prefix is ""
                 if not self.s3_hook.check_for_prefix(
                     bucket_name=self.bucket_name, prefix=self.prefix, delimiter="/"
@@ -140,17 +133,21 @@ class S3DagBundle(BaseDagBundle):
 
         with self.lock():
             if self.archive_key:
-                self._refresh_from_archive()
-            else:
-                self._log.debug(
-                    "Downloading Dags from s3://%s/%s to %s", self.bucket_name, self.prefix, self.s3_dags_dir
-                )
-                self.s3_hook.sync_to_local_dir(
-                    bucket_name=self.bucket_name,
-                    s3_prefix=self.prefix,
-                    local_dir=self.s3_dags_dir,
-                    delete_stale=True,
-                )
+                try:
+                    self._refresh_from_archive()
+                    return
+                except Exception:
+                    self._log.warning("Archive staging failed; falling back to prefix sync", exc_info=True)
+                    (self.path / ".airflow_archive_version").unlink(missing_ok=True)
+            self._log.debug(
+                "Downloading Dags from s3://%s/%s to %s", self.bucket_name, self.prefix, self.s3_dags_dir
+            )
+            self.s3_hook.sync_to_local_dir(
+                bucket_name=self.bucket_name,
+                s3_prefix=self.prefix,
+                local_dir=self.s3_dags_dir,
+                delete_stale=True,
+            )
 
     def _refresh_from_archive(self) -> None:
         if self.archive_key is None:

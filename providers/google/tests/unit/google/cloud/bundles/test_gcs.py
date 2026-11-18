@@ -23,6 +23,7 @@ from google.api_core.exceptions import NotFound
 
 import airflow.version
 from airflow.models import Connection
+from airflow.providers.google.cloud.hooks.gcs import GCSHook
 
 from tests_common.test_utils.config import conf_vars
 
@@ -70,15 +71,10 @@ class TestGCSDagBundle:
             url == f"https://console.cloud.google.com/storage/browser/{GCS_BUCKET_NAME}/{GCS_BUCKET_PREFIX}"
         )
 
-    def test_archive_key_and_prefix_are_mutually_exclusive(self):
-        with pytest.raises(ValueError, match="Only one of prefix or archive_key can be configured"):
-            GCSDagBundle(
-                name="test",
-                gcp_conn_id=GCP_CONN_ID,
-                bucket_name=GCS_BUCKET_NAME,
-                prefix=GCS_BUCKET_PREFIX,
-                archive_key="dags.tar.gz",
-            )
+    def test_archive_key_and_prefix_can_be_configured_together(self):
+        bundle = GCSDagBundle(name="test", bucket_name="bucket", prefix="dags/", archive_key="bundle.tar.gz")
+        assert bundle.prefix == "dags/"
+        assert bundle.archive_key == "bundle.tar.gz"
 
     @patch("airflow.providers.google.cloud.bundles.gcs.stage_bundle_from_archive")
     @patch("airflow.providers.google.cloud.bundles.gcs.GCSDagBundle.gcs_hook", new_callable=PropertyMock)
@@ -120,6 +116,30 @@ class TestGCSDagBundle:
             bundle.refresh()
         with pytest.raises(ValueError, match="GCS url with version is not supported"):
             bundle.view_url("test_version")
+
+    @pytest.mark.parametrize(
+        "error", [NotFound("missing"), OSError("download failed"), ValueError("unsafe archive")]
+    )
+    @pytest.mark.parametrize("prefix", ["", "dags/"])
+    @patch("airflow.providers.google.cloud.bundles.gcs.GCSDagBundle._refresh_from_archive", autospec=True)
+    @patch("airflow.providers.google.cloud.bundles.gcs.GCSDagBundle.gcs_hook", new_callable=PropertyMock)
+    def test_archive_failure_uses_prefix(self, hook_property, refresh_archive, error, prefix):
+        hook = MagicMock(spec=GCSHook)
+        hook_property.return_value = hook
+        hook.get_conn.return_value.bucket.return_value.get_blob.return_value = None
+        refresh_archive.side_effect = error
+        bundle = GCSDagBundle(
+            name="fallback", bucket_name="bucket", prefix=prefix, archive_key="bundle.tar.gz"
+        )
+        bundle.initialize()
+        assert bundle.is_initialized
+        hook.sync_to_local_dir.assert_called_once_with(
+            bucket_name="bucket", prefix=prefix, local_dir=bundle.path, delete_stale=True
+        )
+
+        hook.sync_to_local_dir.side_effect = OSError("prefix unavailable")
+        with pytest.raises(OSError, match="prefix unavailable"):
+            bundle.refresh()
 
     def test_local_dags_path_is_not_a_directory(self, bundle_temp_dir):
         bundle_name = "test"

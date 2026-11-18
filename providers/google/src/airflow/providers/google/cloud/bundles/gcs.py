@@ -42,8 +42,8 @@ class GCSDagBundle(BaseDagBundle):
     :param gcp_conn_id: Airflow connection ID for GCS.  Defaults to GoogleBaseHook.default_conn_name.
     :param bucket_name: The name of the GCS bucket containing the Dag files.
     :param prefix: Optional subdirectory within the GCS bucket where the Dags are stored.
-    :param archive_key: Optional key of a ``.tar.gz`` archive containing the Dags. Mutually exclusive with
-        ``prefix``.
+    :param archive_key: Optional key of a ``.tar.gz`` archive containing the Dags. If staging fails,
+        synchronise individual files from ``prefix`` instead.
     """
 
     supports_versioning = False
@@ -62,8 +62,6 @@ class GCSDagBundle(BaseDagBundle):
         self.bucket_name = bucket_name
         self.prefix = prefix
         self.archive_key = archive_key
-        if self.prefix and self.archive_key:
-            raise ValueError("Only one of prefix or archive_key can be configured.")
         # Local path where GCS Dags are downloaded
         self.gcs_dags_dir: Path = self.base_dir
 
@@ -92,12 +90,7 @@ class GCSDagBundle(BaseDagBundle):
             except NotFound:
                 raise ValueError(f"GCS bucket '{self.bucket_name}' does not exist.")
 
-            if self.archive_key:
-                if self._get_archive() is None:
-                    raise ValueError(
-                        f"GCS archive 'gs://{self.bucket_name}/{self.archive_key}' does not exist."
-                    )
-            elif self.prefix:
+            if self.prefix and not self.archive_key:
                 # don't check when prefix is ""
                 if not self.gcs_hook.list(bucket_name=self.bucket_name, prefix=self.prefix):
                     raise ValueError(f"GCS prefix 'gs://{self.bucket_name}/{self.prefix}' does not exist.")
@@ -143,17 +136,21 @@ class GCSDagBundle(BaseDagBundle):
 
         with self.lock():
             if self.archive_key:
-                self._refresh_from_archive()
-            else:
-                self._log.debug(
-                    "Downloading Dags from gs://%s/%s to %s", self.bucket_name, self.prefix, self.gcs_dags_dir
-                )
-                self.gcs_hook.sync_to_local_dir(
-                    bucket_name=self.bucket_name,
-                    prefix=self.prefix,
-                    local_dir=self.gcs_dags_dir,
-                    delete_stale=True,
-                )
+                try:
+                    self._refresh_from_archive()
+                    return
+                except Exception:
+                    self._log.warning("Archive staging failed; falling back to prefix sync", exc_info=True)
+                    (self.path / ".airflow_archive_version").unlink(missing_ok=True)
+            self._log.debug(
+                "Downloading Dags from gs://%s/%s to %s", self.bucket_name, self.prefix, self.gcs_dags_dir
+            )
+            self.gcs_hook.sync_to_local_dir(
+                bucket_name=self.bucket_name,
+                prefix=self.prefix,
+                local_dir=self.gcs_dags_dir,
+                delete_stale=True,
+            )
 
     def _get_archive(self) -> Blob | None:
         if self.archive_key is None:
