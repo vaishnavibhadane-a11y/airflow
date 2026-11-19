@@ -256,6 +256,7 @@ class TestWasbTaskHandler:
 
     def test_write_append_blob_creates_and_appends_at_offsets(self, tmp_path):
         from types import SimpleNamespace
+
         from azure.core.exceptions import ResourceNotFoundError
 
         blobs: dict[str, bytearray] = {}
@@ -320,7 +321,9 @@ class TestWasbTaskHandler:
 
     def test_write_append_blob_chunks_large_payload_and_rolls_over_at_block_limit(self, tmp_path):
         from types import SimpleNamespace
+
         from azure.core.exceptions import ResourceNotFoundError
+
         from airflow.providers.microsoft.azure.log.wasb_task_handler import (
             MAX_APPEND_BLOCK_BYTES,
             MAX_APPEND_BLOCKS,
@@ -381,12 +384,13 @@ class TestWasbTaskHandler:
         def fake_read(location):
             return stored.get(location, "")
 
-        def fake_write(log, location, append=False):
-            stored[location] = log
+        def fake_load_string(log, container_name, blob_name, overwrite=False):
+            stored[blob_name] = log
 
         io.wasb_log_exists = fake_exists
         io.wasb_read = fake_read
-        io.wasb_write = fake_write
+        io.hook = mock.MagicMock()
+        io.hook.load_string.side_effect = fake_load_string
 
         assert io.write("old", self.remote_log_location, append=True) is True
         assert io.write("new", self.remote_log_location, append=True) is True

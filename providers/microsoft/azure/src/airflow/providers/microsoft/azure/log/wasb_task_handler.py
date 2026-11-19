@@ -17,6 +17,7 @@
 # under the License.
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 from functools import cached_property
@@ -39,8 +40,10 @@ if TYPE_CHECKING:
     from airflow.utils.log.file_task_handler import LogMessages, LogSourceInfo
 
 MAX_APPEND_BLOCK_BYTES = 4 * 1024 * 1024  # 4 MiB Azure AppendBlob per-block limit
-MAX_APPEND_BLOCKS = 50_000                # 50,000 blocks per AppendBlob limit
+MAX_APPEND_BLOCKS = 50_000  # 50,000 blocks per AppendBlob limit
 VALID_WRITE_MODES = frozenset({"block_blob", "append_blob"})
+
+
 @attrs.define
 class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
     remote_base: str
@@ -195,7 +198,8 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
             return ""
 
     def write(self, log: str, remote_log_location: str, append: bool = True) -> bool:
-        """Write the log to the remote location.
+        """
+        Write the log to the remote location.
 
         :param log: the log to write to the remote_log_location
         :param remote_log_location: the log's location in remote storage
@@ -217,7 +221,7 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
             if old_log:
                 log = f"{old_log}\n{log}"
         try:
-            self.wasb_write(log, remote_log_location, append=False)
+            self.hook.load_string(log, self.wasb_container, remote_log_location, overwrite=True)
         except Exception:
             self.log.exception("Could not write logs to %s", remote_log_location)
             return False
@@ -245,7 +249,6 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
                     return self._write_block_blob(log, target_location, append=True)
                 current_offset = props.size or 0
                 committed_blocks = getattr(props, "blob_committed_block_count", 0) or 0
-
 
         payload = log.encode("utf-8")
         part_index = 0
@@ -295,8 +298,6 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
             stem, ext = remote_log_location.rsplit(".", 1)
             return f"{stem}.part{part_index:05d}.{ext}"
         return f"{remote_log_location}.part{part_index:05d}"
-
-    
 
 
 class WasbTaskHandler(FileTaskHandler, LoggingMixin):
