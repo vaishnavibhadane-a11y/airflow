@@ -1399,3 +1399,125 @@ class TestBundlePathSysPath:
 
         assert str(tmp_path) not in dag.description
         assert sys.path == syspath_before
+
+
+class TestDagBagIncludeExamples:
+    """
+    Tests for backward-compatible `include_examples` handling in DagBag and BundleDagBag.
+    """
+
+    def test_include_examples_omitted_default(self, tmp_path):
+        """Omitting `include_examples` preserves 3.3+ behavior and emits no DeprecationWarning."""
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            dagbag = DagBag(dag_folder=str(tmp_path))
+            dagbag.collect_dags(dag_folder=str(tmp_path))
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert deprecation_warnings == []
+        assert dagbag.dags == {}
+
+    def test_include_examples_explicit_true_init_and_collect_dags(self, tmp_path):
+        """Passing `include_examples=True` loads example DAGs and emits a single DeprecationWarning."""
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            dagbag = DagBag(dag_folder=str(tmp_path), include_examples=True)
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(deprecation_warnings) == 1
+        assert len(dagbag.dags) > 0
+
+        # Also verify explicit call to collect_dags(include_examples=True)
+        empty_dagbag = DagBag(dag_folder=str(tmp_path))
+        with warnings.catch_warnings(record=True) as collect_recorded:
+            warnings.simplefilter("always")
+            empty_dagbag.collect_dags(dag_folder=str(tmp_path), include_examples=True)
+
+        collect_warnings = [
+            w
+            for w in collect_recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(collect_warnings) == 1
+        assert len(empty_dagbag.dags) > 0
+
+    def test_include_examples_explicit_false_init_and_collect_dags(self, tmp_path):
+        """Passing `include_examples=False` skips example DAGs without TypeError and emits DeprecationWarning."""
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            dagbag = DagBag(dag_folder=str(tmp_path), include_examples=False)
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(deprecation_warnings) == 1
+        assert dagbag.dags == {}
+
+        # Also verify explicit call to collect_dags(include_examples=False)
+        with warnings.catch_warnings(record=True) as collect_recorded:
+            warnings.simplefilter("always")
+            dagbag.collect_dags(dag_folder=str(tmp_path), include_examples=False)
+
+        collect_warnings = [
+            w
+            for w in collect_recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(collect_warnings) == 1
+        assert dagbag.dags == {}
+
+    def test_bundle_dagbag_ignores_include_examples_true(self, tmp_path):
+        """BundleDagBag is strictly scoped to a single bundle and warns when `include_examples=True` is passed."""
+        with pytest.warns(UserWarning, match="include_examples"):
+            bag = BundleDagBag(
+                dag_folder=str(tmp_path),
+                bundle_path=tmp_path,
+                bundle_name="test_bundle",
+                include_examples=True,
+            )
+        assert bag.dags == {}
+
+    def test_bundle_dagbag_allows_omitted_or_false(self, tmp_path):
+        """BundleDagBag works normally when `include_examples` is omitted or explicitly False."""
+        # Omitted -> no warning, no error
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            bag_omitted = BundleDagBag(
+                dag_folder=str(tmp_path), bundle_path=tmp_path, bundle_name="test_bundle"
+            )
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert deprecation_warnings == []
+        assert bag_omitted.dags == {}
+
+        # Explicit False -> emits DeprecationWarning, does not raise ValueError
+        with warnings.catch_warnings(record=True) as false_recorded:
+            warnings.simplefilter("always")
+            bag_false = BundleDagBag(
+                dag_folder=str(tmp_path),
+                bundle_path=tmp_path,
+                bundle_name="test_bundle",
+                include_examples=False,
+            )
+
+        false_warnings = [
+            w
+            for w in false_recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(false_warnings) == 1
+        assert bag_false.dags == {}
