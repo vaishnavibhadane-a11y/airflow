@@ -21,7 +21,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response, status
-from pydantic import JsonValue
+from pydantic import JsonValue, field_validator
 from sqlalchemy import delete
 from sqlalchemy.sql.selectable import Select
 
@@ -177,6 +177,13 @@ class GetXComSliceFilterParams(BaseModel):
     step: int | None = None
     include_prior_dates: bool = False
 
+    @field_validator("step")
+    @classmethod
+    def validate_step(cls, step: int | None) -> int | None:
+        if step == 0:
+            raise ValueError("slice step cannot be zero")
+        return step
+
 
 @router.get(
     "/{dag_id}/{run_id}/{task_id}/{key:path}/slice",
@@ -199,7 +206,7 @@ def get_mapped_xcom_by_slice(
     )
     query = query.order_by(None)
 
-    step = params.step or 1
+    step = params.step if params.step is not None else 1
 
     # We want to optimize negative slicing (e.g. seq[-10:]) by not doing an
     # additional COUNT query if possible. This is possible unless both start and

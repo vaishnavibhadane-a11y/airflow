@@ -220,6 +220,12 @@ class TestXComsGetEndpoint:
         assert response.status_code == expected_status
         assert response.json() == expected_json
 
+    def test_xcom_get_with_zero_slice_step(self, client):
+        response = client.get("/execution/xcoms/dag/runid/task/xcom_1/slice?step=0")
+
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["query", "step"]
+
     @pytest.mark.parametrize(
         "key",
         [
