@@ -2771,6 +2771,19 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ),
                 )
 
+            if dag_run.bundle_version is not None and dag_run.created_dag_version_id is None:
+                self.log.error(
+                    "Queued DagRun '%s' for DAG '%s' has an unresolvable pinned version "
+                    "(bundle_version=%s, created_dag_version_id=None); marking run as failed",
+                    dag_run.run_id,
+                    dag_run.dag_id,
+                    dag_run.bundle_version,
+                )
+                dag_run.set_state(DagRunState.FAILED)
+                
+               
+            dag = dag_run.dag = cached_get_dag(dag_run)
+
         # cache saves time during scheduling of many dag_runs for same dag
         cached_get_dag: Callable[[DagRun], SerializedDAG | None] = lru_cache()(
             partial(self.scheduler_dag_bag.get_dag_for_run, session=session)
