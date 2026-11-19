@@ -349,6 +349,63 @@ class TestWatchedSubprocess:
             lambda: [EnvironmentVariablesBackend(), fresh_execution_backend()],
         )
 
+    @pytest.mark.parametrize(
+            ("sigchld", "expected_rc"),
+            [
+                pytest.param(signal.SIG_DFL, 1, id="normal-exit"),
+                pytest.param(signal.SIG_IGN, -1, id="exit-status-already-reaped"),
+            ],
+    )
+    def test_wait_returns_when_task_process_exit_status_is_lost(
+        self, client_with_ti_start, sigchld, expected_rc
+    ):
+        """
+        If the task process is reaped by someone else (here: SIGCHLD=SIG_IGN makes the kernel do it),
+        psutil's wait() returns None. The supervisor must still notice the exit instead of hanging.
+        """
+        class SupervisorHung(Exception):
+            pass
+
+        def on_alarm(signum, frame):
+            raise SupervisorHung()
+
+        def subprocess_main():
+            CommsDecoder()._get_response()
+            # Exit without reporting a terminal state, like a crash or OOM skill
+            os._exit(1)
+
+        old_sigchld = signal.signal(signal.SIGCHLD, sigchld)
+        old_sigalrm = signal.signal(signal.SIGALRM, on_alarm)
+        try:
+            proc = ActivitySubprocess.start(
+                dag_rel_path=os.devnull,
+                bundle_info=FAKE_BUNDLE,
+                what=TaskInstance(
+                    id=uuid7(),
+                    task_id="b",
+                    dag_id="c",
+                    run_id="d",
+                    try_number=1,
+                    dag_version_id=uuid7(),
+                    queue="default",
+                ),
+                client=client_with_ti_start,
+                target=subprocess_main,
+            )
+            signal.alarm(30)
+
+            try:
+                rc = proc.wait()
+            except SupervisorHung:
+                pytest.fail("Supervisor still waiting 30s after the task process exited")
+            finally:
+                signal.alarm(0)
+        finally:
+            signal.signal(signal.SIGALRM, old_sigalrm)
+            signal.signal(signal.SIGCHLD, old_sigchld)
+        
+        assert rc == expected_rc
+
     def test_reading_from_pipes(self, captured_logs, time_machine, client_with_ti_start):
         def subprocess_main():
             # This is run in the subprocess!
