@@ -363,3 +363,31 @@ class TestWasbTaskHandler:
         assert rollover_key in blobs
         assert len(blobs[rollover_key]) == MAX_APPEND_BLOCK_BYTES + 10
         assert block_counts[rollover_key] == 2
+
+    def test_write_block_blob_appends_without_duplication(self, tmp_path):
+        stored: dict[str, str] = {}
+
+        io = WasbRemoteLogIO(
+            remote_base="remote/log/location",
+            base_log_folder=str(tmp_path),
+            delete_local_copy=False,
+            wasb_container=self.container_name,
+        )
+        assert io.write_mode == "block_blob"
+
+        def fake_exists(location):
+            return location in stored
+
+        def fake_read(location):
+            return stored.get(location, "")
+
+        def fake_write(log, location, append=False):
+            stored[location] = log
+
+        io.wasb_log_exists = fake_exists
+        io.wasb_read = fake_read
+        io.wasb_write = fake_write
+
+        assert io.write("old", self.remote_log_location, append=True) is True
+        assert io.write("new", self.remote_log_location, append=True) is True
+        assert stored[self.remote_log_location] == "old\nnew"

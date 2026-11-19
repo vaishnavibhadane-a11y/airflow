@@ -195,34 +195,29 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
             return ""
 
     def write(self, log: str, remote_log_location: str, append: bool = True) -> bool:
-        """
-        Write the log to the remote_log_location. Fails silently if no hook was created.
+        """Write the log to the remote location.
 
         :param log: the log to write to the remote_log_location
         :param remote_log_location: the log's location in remote storage
         :param append: if False, any existing log file is overwritten. If True,
             the new log is appended to any existing logs.
         """
-        if append and self.wasb_log_exists(remote_log_location):
-            old_log = self.wasb_read(remote_log_location)
-            log = f"{old_log}\n{log}" if old_log else log
+        if append and self.write_mode == "append_blob":
+            try:
+                return self._write_append_blob(log, remote_log_location)
+            except Exception:
+                self.log.exception("Could not write logs to %s", remote_log_location)
+                return False
 
-        try:
-            self.hook.load_string(log, self.wasb_container, remote_log_location, overwrite=True)
-        except Exception:
-            self.log.exception("Could not write logs to %s", remote_log_location)
-            return False
         return self._write_block_blob(log, remote_log_location, append=append)
-    
+
     def _write_block_blob(self, log: str, remote_log_location: str, append: bool = True) -> bool:
         if append and self.wasb_log_exists(remote_log_location):
             old_log = self.wasb_read(remote_log_location)
             if old_log:
-                sep = "" if old_log.endswith("\n") else "\n"
-                log = f"{old_log}{sep}{log}"
-
+                log = f"{old_log}\n{log}"
         try:
-            self.hook.load_string(log, self.wasb_container, remote_log_location, overwrite=True)
+            self.wasb_write(log, remote_log_location, append=False)
         except Exception:
             self.log.exception("Could not write logs to %s", remote_log_location)
             return False
