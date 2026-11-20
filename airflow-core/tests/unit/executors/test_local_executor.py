@@ -529,30 +529,6 @@ class TestLocalExecutorCallbackSupport:
         assert proc.join.call_count >= 2
         proc.close.assert_called_once()
 
-    # def test_end_drains_result_queue_to_avoid_join_deadlock(self):
-    #     """Verify end() drains a full result_queue pipe so a blocked worker can exit."""
-
-    #     def _blocked_writer_worker(result_q):
-    #         payload = "x" * 4096
-    #         for i in range(40):
-    #             result_q.put((f"key_{i}", State.SUCCESS, payload))
-
-    #     executor = LocalExecutor(parallelism=1)
-    #     executor.activity_queue = SimpleQueue()
-    #     executor.result_queue = SimpleQueue()
-    #     executor.change_state = mock.MagicMock()
-
-    #     proc = multiprocessing.Process(target=_blocked_writer_worker, args=(executor.result_queue,))
-    #     proc.start()
-    #     executor.workers = {proc.pid: proc}
-
-    #     time.sleep(0.1)
-
-    #     executor.end()
-
-    #     assert not proc.is_alive()
-    #     assert executor.change_state.call_count == 40
-
     def test_end_drains_result_queue_to_avoid_join_deadlock(self):
         """Verify end() drains a full result_queue pipe so a blocked worker can exit."""
 
@@ -616,27 +592,6 @@ class TestLocalExecutorCallbackSupport:
         proc.kill.assert_called_once()
         executor.activity_queue.close.assert_called_once()
         executor.result_queue.close.assert_called_once()
-
-    # --- PR #70545 & PR #75086: Runtime dispatch draining, blocked put & rollback ---
-
-    # def test_process_workloads_drains_results_before_put(self):
-    #     executor = LocalExecutor(parallelism=1)
-    #     executor.start()
-    #     try:
-    #         call_order = []
-    #         workload = _make_task_workload()
-    #         executor.queued_tasks[workload.key] = workload
-
-    #         executor._read_results = lambda: call_order.append("read_results")
-    #         executor.activity_queue.put = lambda item: call_order.append("put")
-
-    #         executor._process_workloads([workload])
-
-    #         assert call_order == ["read_results", "put"]
-    #         assert workload.key not in executor.queued_tasks
-    #         assert workload.key in executor.running
-    #     finally:
-    #         executor.end()
 
     def test_process_workloads_drains_results_before_put(self):
         executor = LocalExecutor(parallelism=1)
