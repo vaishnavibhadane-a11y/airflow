@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import re
 
 import pytest
 
@@ -37,6 +38,40 @@ from airflow.providers.ssh.utils.remote_job import (
     build_windows_wrapper_command,
     generate_job_id,
 )
+
+
+# PowerShell ends a single-quoted string at any of these; a doubled one stands for itself.
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _decode(cmd: str) -> str:
+    return base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le")
+
+
+def _read_ps_single_quoted(text: str) -> tuple[str, str]:
+    """Read the PowerShell single-quoted string at the start of ``text``; return (value, rest)."""
+    assert text[0] in _PS_QUOTES, f"not a single-quoted string: {text[:40]!r}"
+    value, i = [], 1
+    while i < len(text):
+        if text[i] in _PS_QUOTES:
+            if i + 1 < len(text) and text[i + 1] in _PS_QUOTES:
+                value.append(text[i + 1])
+                i += 2
+                continue
+            return "".join(value), text[i + 1 :]
+        value.append(text[i])
+        i += 1
+    raise AssertionError("unterminated single-quoted string")
+
+
+def _eval_ps_path(expr: str, env: dict[str, str]) -> str:
+    """Evaluate a path expression the Windows builders emit: ``'...'`` or ``($env:NAME + '...')``."""
+    if expr.startswith("($env:"):
+        name, rest = expr[len("($env:") :].split(" + ", 1)
+        value, rest = _read_ps_single_quoted(rest)
+        assert rest.startswith(")")
+        return env[name] + value
+    return _read_ps_single_quoted(expr)[0]
 
 
 class TestGenerateJobId:
@@ -135,11 +170,9 @@ class TestBuildWindowsWrapperCommand:
 
         assert "powershell.exe" in wrapper
         assert "-EncodedCommand" in wrapper
-        # Decode and verify script content
-        encoded_script = wrapper.split("-EncodedCommand ")[1]
-        decoded_script = base64.b64decode(encoded_script).decode("utf-16-le")
+        decoded_script = _decode(wrapper)
         assert "New-Item -ItemType Directory" in decoded_script
-        assert "Start-Process" in decoded_script
+        assert "Win32_Process" in decoded_script
 
     def test_with_environment(self):
         """Test Windows wrapper with environment variables."""
@@ -151,6 +184,104 @@ class TestBuildWindowsWrapperCommand:
         )
         assert wrapper is not None
         assert "-EncodedCommand" in wrapper
+
+    def test_command_reaches_its_script_verbatim(self):
+        """The command is written to cmd.ps1 as a quoted literal, so no character in it is special."""
+        command = "python -c \"print(1+1)\"\n$s = @'\nline\n'@\nWrite-Output `$done \u2019q $(hostname)"
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command(command, paths))
+
+        parsed, rest = _read_ps_single_quoted(script.split('WriteAllText("$d\\cmd.ps1", ', 1)[1])
+        assert parsed == command
+        assert rest.startswith(", ")
+
+    def test_job_script_runs_without_file_so_policy_cannot_block_it(self):
+        """-File is refused under a signed-only Group Policy; the job script is run as a script block."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        assert "-File" not in script
+        assert "[scriptblock]::Create([IO.File]::ReadAllText(" in script
+
+    def test_log_stays_readable_and_gets_every_stream(self):
+        """Add-Content locks the log until the command ends, and 2>&1 alone drops Write-Host."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        assert "[System.IO.FileStream]::new($logPath, 'Append', 'Write', 'ReadWrite')" in script
+        assert "$log.AutoFlush = $true" in script
+        assert "Add-Content" not in script
+        pipeline = script.split('& "$b\\cmd.ps1" *>&1 |', 1)[1].split("$ec = ", 1)[0]
+        assert '[System.Management.Automation.ErrorRecord]) { "$_" }' in pipeline
+        assert (
+            pipeline.index("ErrorRecord") < pipeline.index("Out-String -Stream") < pipeline.index("WriteLine")
+        )
+
+    def test_environment_cannot_redirect_the_log(self):
+        """The writer opens a local path, so an environment entry named LOG_FILE changes nothing."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths, environment={"LOG_FILE": "C:\\x"}))
+
+        assert script.index('$logPath = "$b\\stdout.log"') < script.index("$env:LOG_FILE = 'C:\\x'")
+        assert "FileStream]::new($logPath," in script
+
+    def test_exit_code_is_written_however_the_command_ends(self):
+        """exit, throw and parse errors all reach finally; a negative code is recorded unsigned."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        before_try, rest = script.split("\ntry {\n", 1)
+        try_block, rest = rest.split("\n} catch {\n", 1)
+        catch_block, finally_block = rest.split("\n} finally {\n", 1)
+        assert before_try.rstrip().endswith("$ec = 1")
+        assert '& "$b\\cmd.ps1"' in try_block
+        assert "$ec = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }" in try_block
+        assert "$log.WriteLine" in catch_block
+        assert finally_block.index("if ($ec -lt 0) { $ec += 4294967296 }") < finally_block.index("exit_code")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("it\u2019s $HOME and $(hostname)", id="quotes-and-expansions"),
+            pytest.param("a\n'@\nb\n\u2019@", id="here-string-terminators"),
+        ],
+    )
+    def test_environment_value_is_literal(self, value):
+        """Values are single-quoted, typographic quotes included, so nothing expands or ends the script."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths, environment={"MY_VAR": value}))
+
+        parsed, rest = _read_ps_single_quoted(script.split("$env:MY_VAR = ", 1)[1])
+        assert parsed == value
+        assert rest.startswith(";")
+        job_script = script.split("@'\n", 1)[1]
+        assert re.findall(f"^[{_PS_QUOTES}]@", job_script, re.M) == ["'@"]
+
+    def test_job_starts_in_the_ssh_session_directory(self):
+        """Without a working directory, Win32_Process.Create starts the job in System32."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        assert ", $PWD.ProviderPath, $null)" in script
+
+    def test_setup_failure_fails_submission(self):
+        """A failed setup step or Create must stop the wrapper before it reports a job id."""
+        paths = RemoteJobPaths(job_id="test_job", remote_os="windows")
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        assert script.startswith("$ErrorActionPreference = 'Stop'\n")
+        assert 'trap { [Console]::Error.WriteLine("$_"); exit 1 }' in script
+        check = script.index("if ($p.ReturnValue -ne 0)")
+        assert check < script.index("exit 1", check) < script.index("Write-Output 'test_job'")
+        assert script.index("exit 1", check) < script.index('"$d\\pid"')
 
 
 class TestLogTailCommands:
@@ -171,6 +302,8 @@ class TestLogTailCommands:
         decoded_script = base64.b64decode(encoded_script).decode("utf-16-le")
         assert "Seek(100" in decoded_script
         assert "1024" in decoded_script
+        assert "[Console]::OpenStandardOutput()" in decoded_script
+        assert "$out.Write($bytes, 0, $bytes.Length)" in decoded_script
 
 
 class TestFileSizeCommands:
@@ -221,9 +354,8 @@ class TestKillCommands:
         cmd = build_windows_kill_command("C:\\temp\\pid")
         assert "powershell.exe" in cmd
         assert "-EncodedCommand" in cmd
-        encoded_script = cmd.split("-EncodedCommand ")[1]
-        decoded_script = base64.b64decode(encoded_script).decode("utf-16-le")
-        assert "Stop-Process" in decoded_script
+        decoded_script = _decode(cmd)
+        assert "taskkill.exe" in decoded_script
 
 
 class TestCleanupCommands:
@@ -252,3 +384,88 @@ class TestCleanupCommands:
         """Test Windows cleanup rejects paths outside expected base directory."""
         with pytest.raises(ValueError, match="Invalid job directory"):
             build_windows_cleanup_command("C:\\temp\\other_dir")
+
+
+class TestWindowsPathQuoting:
+    """Job paths reach PowerShell literally; only a leading ``$env:NAME`` is expanded."""
+
+    BUILDERS = ["wrapper", "cleanup", "kill", "log_tail", "file_size", "completion"]
+
+    @staticmethod
+    def _builders(paths, builder: str):
+        """Return (command, prefix_before_path, expected_path) for a single builder."""
+        builders = {
+            "wrapper": lambda: (build_windows_wrapper_command("hostname", paths), "$d = ", paths.job_dir),
+            "cleanup": lambda: (
+                build_windows_cleanup_command(paths.job_dir),
+                "-LiteralPath ",
+                paths.job_dir,
+            ),
+            "kill": lambda: (build_windows_kill_command(paths.pid_file), "$path = ", paths.pid_file),
+            "log_tail": lambda: (build_windows_log_tail_command(paths.log_file, 0, 64), "$path = ", paths.log_file),
+            "file_size": lambda: (build_windows_file_size_command(paths.log_file), "$path = ", paths.log_file),
+            "completion": lambda: (
+                build_windows_completion_check_command(paths.exit_code_file),
+                "$path = ",
+                paths.exit_code_file,
+            ),
+        }
+        return builders[builder]()
+
+    BASE_DIRS = [
+        pytest.param(None, id="default-base-dir"),
+        pytest.param("$Env:TEMP\\jobs", id="env-prefix-any-case"),
+        pytest.param("D:\\jobs [1] $x `y \u2019q 'z' $(hostname)", id="metacharacters"),
+    ]
+
+    @staticmethod
+    def _resolved(path: str) -> str:
+        return re.sub(r"(?i)^\$env:TEMP", lambda _: "C:\\Temp", path)
+
+    @pytest.mark.parametrize("builder", BUILDERS)
+    @pytest.mark.parametrize("base_dir", BASE_DIRS)
+    def test_path_evaluates_to_itself(self, builder, base_dir):
+        if builder == "cleanup" and base_dir is not None:
+            pytest.skip("cleanup requires default WINDOWS_DEFAULT_BASE_DIR prefix")
+        paths = RemoteJobPaths(job_id="job_123", remote_os="windows", base_dir=base_dir)
+        cmd, prefix, path = self._builders(paths, builder)
+
+        expr = _decode(cmd).split(prefix, 1)[1]
+
+        assert _eval_ps_path(expr, env={"TEMP": "C:\\Temp"}) == self._resolved(path)
+
+    @pytest.mark.parametrize("base_dir", BASE_DIRS)
+    def test_wrapper_expands_env_prefix_once(self, base_dir):
+        """The job's process gets the resolved $d, so it never re-expands $env:NAME itself."""
+        paths = RemoteJobPaths(job_id="job_123", remote_os="windows", base_dir=base_dir)
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        env_prefix = r"(?i)\$env:TEMP"
+        assert len(re.findall(env_prefix, script)) == len(re.findall(env_prefix, paths.job_dir))
+        assert "$launch = 'powershell.exe" in script
+        assert "+ $q +" in script
+
+    @pytest.mark.parametrize("base_dir", BASE_DIRS)
+    def test_launch_command_evaluates_to_the_job_dir(self, base_dir):
+        """$launch quotes the resolved $d at runtime; emulate that step and read the result back."""
+        paths = RemoteJobPaths(job_id="job_123", remote_os="windows", base_dir=base_dir)
+        resolved = self._resolved(paths.job_dir)
+
+        script = _decode(build_windows_wrapper_command("hostname", paths))
+
+        pattern = re.search(r"\$q = \"'\" \+ \(\$d -replace \"(.+?)\", '\$1\$1'\) \+ \"'\"", script)
+        assert pattern
+        q = "'" + re.sub(pattern.group(1), r"\1\1", resolved) + "'"
+        head, tail = script.split("$launch = ", 1)[1].split("\n", 1)[0].split(" + $q + ")
+        launch = _read_ps_single_quoted(head)[0] + q + _read_ps_single_quoted(tail)[0]
+        assert _read_ps_single_quoted(launch.split("$b=", 1)[1])[0] == resolved
+        assert launch.endswith('ReadAllText($b + \'\\job.ps1\')))"')
+
+    @pytest.mark.parametrize("builder", BUILDERS)
+    def test_paths_are_never_globbed(self, builder):
+        """``-Path``, named or positional, reads ``[`` and `` ` `` as wildcards."""
+        paths = RemoteJobPaths(job_id="job_123", remote_os="windows")
+        script = _decode(self._builders(paths, builder)[0])
+        cmdlets = r"Test-Path | Get-Item | Get-Content | Set-Content | Add-Content | Remove-Item | Move-Item"
+        assert not re.search(rf"\b({cmdlets})\b(?![^\n]*-LiteralPath)", script)
