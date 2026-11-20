@@ -266,7 +266,7 @@ class TriggerDagRunOperator(BaseOperator):
         else:
             if AIRFLOW_V_3_0_PLUS:
                 run_id = DagRun.generate_run_id(
-                    run_type=DagRunType.MANUAL,
+                    run_type=DagRunType.OPERATOR_TRIGGERED,
                     logical_date=parsed_logical_date,
                     run_after=parsed_run_after or timezone.utcnow(),
                 )

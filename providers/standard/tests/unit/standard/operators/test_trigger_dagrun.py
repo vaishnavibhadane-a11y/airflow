@@ -140,7 +140,7 @@ class TestDagRunOperator:
                 assert exc_info.value.note == "Test note"
 
             expected_run_id = DagRun.generate_run_id(
-                run_type=DagRunType.MANUAL, run_after=task.run_after
+                run_type=DagRunType.OPERATOR_TRIGGERED, run_after=task.run_after
             ).rsplit("_", 1)[0]
             # rsplit because last few characters are random.
             assert exc_info.value.dag_run_id.rsplit("_", 1)[0] == expected_run_id
@@ -175,7 +175,7 @@ class TestDagRunOperator:
                 assert exc_info.value.note == "Test note"
 
             expected_run_id = DagRun.generate_run_id(
-                run_type=DagRunType.MANUAL, run_after=timezone.utcnow()
+                run_type=DagRunType.OPERATOR_TRIGGERED, run_after=timezone.utcnow()
             ).rsplit("_", 1)[0]
             # rsplit because last few characters are random.
             assert exc_info.value.dag_run_id == expected_run_id
