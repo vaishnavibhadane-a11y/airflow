@@ -86,6 +86,7 @@ from airflow.utils.state import DagRunState, State, TaskInstanceState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 from tests_common.test_utils import db
+from tests_common.test_utils.asserts import assert_queries_count
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.dag import sync_dag_to_db
 from tests_common.test_utils.db import clear_db_dags, clear_db_runs
@@ -766,6 +767,24 @@ class TestDagRun:
         assert dr_database.end_date is not None
         assert dr.end_date == dr_database.end_date
 
+    def test_fetch_task_instances_eager_loads_dag_model(self, dag_maker, session):
+        """fetch_task_instances loads dag_model with the TIs, so reading it issues no queries"""
+        with dag_maker(dag_id="test_fetch_tis_eager_dag_model", session=session):
+            EmptyOperator(task_id="t1")
+            EmptyOperator(task_id="t2")
+        dr = dag_maker.create_dagrun()
+        session.commit()
+        session.expunge_all()
+
+        tis = DagRun.fetch_task_instances(dag_id=dr.dag_id, run_id=dr.run_id, session=session)
+
+        assert len(tis) == 2
+        for ti in tis:
+            assert "dag_model" not in sa_inspect(ti).unloaded
+        with assert_queries_count(0, session=session):
+            assert [ti.dag_model.is_paused for ti in tis] == [False, False]
+    
+    
     def test_get_task_instance_on_empty_dagrun(self, dag_maker, session):
         """
         Make sure that a proper value is returned when a dagrun has no task instances

@@ -20,13 +20,20 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
+from sqlalchemy.orm.attributes import set_committed_value
 
 from airflow.models import TaskInstance
+from airflow.models.dag import DagModel
+from airflow.models.dagrun import DagRun
 from airflow.serialization.definitions.baseoperator import SerializedBaseOperator
 from airflow.ti_deps.deps.dag_unpaused_dep import DagUnpausedDep
+from airflow.utils.state import DagRunState
 
 pytestmark = pytest.mark.db_test
 
+def _make_ti():
+    task = SerializedBaseOperator(task_id="op")
+    return TaskInstance(task=task, dag_version_id=mock.MagicMock())
 
 @mock.patch.object(DagUnpausedDep, "_is_dag_paused")
 class TestDagUnpausedDep:
@@ -49,3 +56,49 @@ class TestDagUnpausedDep:
         ti = TaskInstance(task=task, dag_version_id=mock.MagicMock())
 
         assert DagUnpausedDep().is_met(ti=ti)
+
+class TestDagUnpausedDepLoadedRelationships:
+    @pytest.mark.parametrize("is_paused", [True, False])
+    def test_is_dag_paused_uses_loaded_dag_model_without_query(self, is_paused):
+        """An already-loaded dag_model is read from memory; no query is issued."""
+        ti = _make_ti()
+        set_committed_value(ti, "dag_model", DagModel(dag_id=ti.dag_id, is_paused=is_paused))
+        session = mock.MagicMock()
+
+        assert DagUnpausedDep._is_dag_paused(ti, session) is is_paused
+        session.scalar.assert_not_called()
+
+    @pytest.mark.parametrize("is_paused", [True, False])
+    def test_is_dag_paused_falls_back_to_query_when_not_loaded(self, is_paused):
+        """Without a loaded dag_model, the original is_paused query is used."""
+        ti = _make_ti()
+        session = mock.MagicMock()
+        session.scalar.return_value = is_paused
+
+        assert DagUnpausedDep._is_dag_paused(ti, session) is is_paused
+        session.scalar.assert_called_once()
+
+    @mock.patch.object(DagUnpausedDep, "_is_dag_paused")
+    def test_running_dag_run_read_from_loaded_relationship(self, mock_is_dag_paused):
+        """A loaded RUNNING dag_run short-circuits the dep without querying or checking pause."""
+        mock_is_dag_paused.return_value = True 
+        ti = _make_ti()
+        set_committed_value(ti, "dag_run", DagRun(dag_id=ti.dag_id, state=DagRunState.RUNNING))
+        session = mock.MagicMock()
+
+        assert DagUnpausedDep().is_met(ti=ti, session=session)
+        session.scalar.assert_not_called()
+        mock_is_dag_paused.assert_not_called()
+
+    @pytest.mark.parametrize("is_paused", [True, False])
+    def test_no_queries_when_both_relationships_loaded(self, is_paused):
+        """With dag_run and dag_model loaded, the dep is answered without any query."""
+        ti = _make_ti()
+        set_committed_value(ti, "dag_run", DagRun(dag_id=ti.dag_id, state=DagRunState.QUEUED))
+        set_committed_value(ti, "dag_model", DagModel(dag_id=ti.dag_id, is_paused=is_paused))
+        session = mock.MagicMock()
+
+        assert DagUnpausedDep().is_met(ti=ti, session=session) is not is_paused
+        session.scalar.assert_not_called()
+    
+        
