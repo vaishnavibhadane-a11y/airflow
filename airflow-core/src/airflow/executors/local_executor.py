@@ -25,11 +25,13 @@ LocalExecutor.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import multiprocessing
 import multiprocessing.sharedctypes
 import os
 import sys
+import threading
 from multiprocessing import Queue, SimpleQueue
 from typing import TYPE_CHECKING
 
@@ -243,10 +245,12 @@ class LocalExecutor(BaseExecutor):
         self._check_workers()
 
     def _read_results(self):
-        while not self.result_queue.empty():
-            key, state, exc = self.result_queue.get()
-
-            self.change_state(key, state)
+        try:
+            while not self.result_queue.empty():
+                key, state, exc = self.result_queue.get()
+                self.change_state(key, state)
+        except (OSError, EOFError):
+            self.log.exception("Error reading from result queue")
 
     def end(self) -> None:
         """End the executor."""
@@ -263,32 +267,116 @@ class LocalExecutor(BaseExecutor):
             if proc.is_alive():
                 self.activity_queue.put(None)
 
-        for proc in self.workers.values():
-            if proc.is_alive():
-                proc.join()
-            proc.close()
+        # To prevent deadlock, we should consume results from result_queue while waiting for processes to join.
+        # Otherwise, a worker blocked on putting results into a full result_queue pipe will never exit,
+        # and an unbounded proc.join() will hang the scheduler indefinitely.
+        try:
+            for proc in self.workers.values():
+                while proc.is_alive():
+                    self._read_results()
+                    proc.join(timeout=0.05)
+        except (KeyboardInterrupt, SystemExit):
+            self.log.error("KeyboardInterrupt received during shutdown. Force terminating workers.")
+            for proc in self.workers.values():
+                self._terminate_worker_process(proc)
+            raise
+        finally:
+            # Process any extra results before closing
+            self._read_results()
 
-        # Process any extra results before closing
-        self._read_results()
+            for proc in self.workers.values():
+                with contextlib.suppress(ValueError):
+                    proc.close()
 
-        self.activity_queue.close()
-        self.result_queue.close()
+            self.activity_queue.close()
+            self.result_queue.close()
 
     def terminate(self):
-        """Terminate the executor is not doing anything."""
+        """Terminate all worker processes under control of the executor forcefully."""
+        self.log.info("Terminating all LocalExecutor worker processes.")
+        for proc in self.workers.values():
+            self._terminate_worker_process(proc)
+
+    def _terminate_worker_process(self, proc: multiprocessing.Process) -> None:
+        """Terminate a worker process, escalating to kill if it stays alive."""
+        if not proc.is_alive():
+            return
+
+        proc.terminate()
+        proc.join(timeout=0.2)
+        if proc.is_alive():
+            self.log.warning("Worker process %s did not stop after SIGTERM. Sending SIGKILL.", proc.pid)
+            proc.kill()
+            proc.join(timeout=0.2)
 
     def _process_workloads(self, workload_list):
         for workload in workload_list:
-            self.activity_queue.put(workload)
-            # A valid workload will exist in exactly one of these dicts.
-            # One pop will succeed, the others will return None gracefully.
-            removed = (
-                self.queued_tasks.pop(workload.key, None)
-                or self.queued_callbacks.pop(workload.key, None)
-                or self.queued_connection_tests.pop(workload.key, None)
-            )
-            if not removed:
+            queue_dict = None
+            removed = None
+            for q in (self.queued_tasks, self.queued_callbacks, self.queued_connection_tests):
+                if workload.key in q:
+                    queue_dict = q
+                    removed = q.pop(workload.key)
+                    break
+
+            if not removed or queue_dict is None:
                 raise KeyError(f"Workload {workload.key} was not found in any queue")
-        with self._unread_messages:
-            self._unread_messages.value += len(workload_list)
+
+            was_running = workload.key in self.running
+            self.running.add(workload.key)
+            with self._unread_messages:
+                self._unread_messages.value += 1
+            self._read_results()
+            if (put_error := self._put_workload(workload)) is not None:
+                self._undo_dispatch(workload, queue_dict, was_running)
+                raise put_error
+
         self._check_workers()
+
+    def _undo_dispatch(self, workload: ExecutorWorkload, queue_dict: dict, was_running: bool) -> None:
+        """Reverse the bookkeeping of a workload whose put failed, leaving it queued as it was before."""
+        queue_dict[workload.key] = workload
+        if not was_running:
+            self.running.discard(workload.key)
+        with self._unread_messages:
+            self._unread_messages.value -= 1
+
+    def _put_workload(self, workload: ExecutorWorkload) -> BaseException | None:
+        """
+        Put ``workload`` on the activity queue while continuing to drain the result queue.
+
+        The put blocks while the activity pipe is full. If the workers are at the same time blocked
+        writing to a full result pipe, a put on this thread alone would never return, so it runs on a
+        helper thread while this thread keeps reading results.
+
+        :return: the error the put itself raised, in which case the workload was not sent.
+        """
+        put_errors: list[BaseException] = []
+
+        def _put() -> None:
+            try:
+                self.activity_queue.put(workload)
+            except BaseException as e:
+                put_errors.append(e)
+
+        putter = threading.Thread(target=_put, name="local-executor-put", daemon=True)
+        try:
+            putter.start()
+            putter.join(timeout=0.05)
+            while putter.is_alive():
+                if sum(proc.is_alive() for proc in self.workers.values()) < self.parallelism:
+                    # Only a live worker can take the pending write, and workers are otherwise only
+                    # spawned or replaced after the batch: with spawn there are none before the first one,
+                    # and each call starts just one, so a single busy worker must not stop the rest.
+                    self._check_workers()
+                self._read_results()
+                putter.join(timeout=0.05)
+        except BaseException:
+            # end() sends a shutdown message on the same pipe for each live worker, so an interruption
+            # (SIGTERM raises SystemExit here) must not leave this writer blocked behind a full result
+            # pipe. Without a live worker nothing can take the pending write, and end() sends nothing.
+            while putter.is_alive() and any(proc.is_alive() for proc in self.workers.values()):
+                self._read_results()
+                putter.join(timeout=0.05)
+            raise
+        return put_errors[0] if put_errors else None

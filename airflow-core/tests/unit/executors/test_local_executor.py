@@ -20,6 +20,11 @@ from __future__ import annotations
 import gc
 import multiprocessing
 import os
+import signal
+import threading
+import time
+from multiprocessing import SimpleQueue
+from multiprocessing.queues import SimpleQueue as SimpleQueueType
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +47,7 @@ from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.markers import skip_if_force_lowest_dependencies_marker
 
 pytestmark = pytest.mark.db_test
+_ORIGINAL_THREAD_START = threading.Thread.start
 
 # Mock patching doesn't work across process boundaries with 'spawn' (default on macOS)
 # or 'forkserver' (default on Linux with Python 3.14+).
@@ -259,7 +265,6 @@ class TestLocalExecutor:
     @skip_if_force_lowest_dependencies_marker
     @pytest.mark.execution_timeout(30)
     def test_clean_stop_on_signal(self):
-        import signal
 
         executor = LocalExecutor(parallelism=2)
         executor.start()
@@ -504,3 +509,372 @@ class TestLocalExecutorCallbackSupport:
 
         with pytest.raises(RuntimeError, match="Callback subprocess exited with code 1"):
             BaseExecutor.run_workload(callback_workload)
+
+    def test_end_drains_results_while_joining_workers(self):
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock()
+        executor.result_queue = mock.MagicMock()
+        executor.change_state = mock.MagicMock()
+
+        proc = mock.MagicMock()
+        proc.is_alive.side_effect = [True, True, True, False]
+        executor.workers = {1234: proc}
+
+        executor.result_queue.empty.side_effect = [True, False, True, True]
+        executor.result_queue.get.return_value = ("task_key_1", State.SUCCESS, None)
+
+        executor.end()
+
+        executor.change_state.assert_called_once_with("task_key_1", State.SUCCESS)
+        assert proc.join.call_count >= 2
+        proc.close.assert_called_once()
+
+    # def test_end_drains_result_queue_to_avoid_join_deadlock(self):
+    #     """Verify end() drains a full result_queue pipe so a blocked worker can exit."""
+
+    #     def _blocked_writer_worker(result_q):
+    #         payload = "x" * 4096
+    #         for i in range(40):
+    #             result_q.put((f"key_{i}", State.SUCCESS, payload))
+
+    #     executor = LocalExecutor(parallelism=1)
+    #     executor.activity_queue = SimpleQueue()
+    #     executor.result_queue = SimpleQueue()
+    #     executor.change_state = mock.MagicMock()
+
+    #     proc = multiprocessing.Process(target=_blocked_writer_worker, args=(executor.result_queue,))
+    #     proc.start()
+    #     executor.workers = {proc.pid: proc}
+
+    #     time.sleep(0.1)
+
+    #     executor.end()
+
+    #     assert not proc.is_alive()
+    #     assert executor.change_state.call_count == 40
+
+    def test_end_drains_result_queue_to_avoid_join_deadlock(self):
+        """Verify end() drains a full result_queue pipe so a blocked worker can exit."""
+
+        def _blocked_writer_worker(result_q):
+            payload = "x" * 4096
+            for i in range(40):
+                result_q.put((f"key_{i}", State.SUCCESS, payload))
+
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = SimpleQueue()
+        executor.result_queue = SimpleQueue()
+        executor.change_state = mock.MagicMock()
+
+        proc = multiprocessing.Process(target=_blocked_writer_worker, args=(executor.result_queue,))
+        proc.start()
+        executor.workers = {proc.pid: proc}
+
+        time.sleep(0.1)
+
+        executor.end()
+
+        assert proc._closed
+        assert executor.change_state.call_count == 40
+
+    def test_read_results_handles_pipe_errors(self):
+        executor = LocalExecutor(parallelism=1)
+        executor.result_queue = mock.MagicMock()
+        executor.result_queue.empty.return_value = False
+        executor.result_queue.get.side_effect = EOFError("Pipe closed")
+
+        executor._read_results()
+
+    def test_terminate_escalates_sigterm_to_sigkill(self):
+        executor = LocalExecutor(parallelism=1)
+        proc = mock.MagicMock()
+        proc.pid = 9999
+        proc.is_alive.side_effect = [True, True]
+        executor.workers = {9999: proc}
+
+        executor.terminate()
+
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+
+    def test_end_force_terminates_workers_on_keyboard_interrupt(self):
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock()
+        executor.result_queue = mock.MagicMock()
+        executor.result_queue.empty.return_value = True
+
+        proc = mock.MagicMock()
+        proc.pid = 8888
+        proc.is_alive.return_value = True
+        proc.join.side_effect = [KeyboardInterrupt(), None, None]
+        executor.workers = {8888: proc}
+
+        with pytest.raises(KeyboardInterrupt):
+            executor.end()
+
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        executor.activity_queue.close.assert_called_once()
+        executor.result_queue.close.assert_called_once()
+
+    # --- PR #70545 & PR #75086: Runtime dispatch draining, blocked put & rollback ---
+
+    # def test_process_workloads_drains_results_before_put(self):
+    #     executor = LocalExecutor(parallelism=1)
+    #     executor.start()
+    #     try:
+    #         call_order = []
+    #         workload = _make_task_workload()
+    #         executor.queued_tasks[workload.key] = workload
+
+    #         executor._read_results = lambda: call_order.append("read_results")
+    #         executor.activity_queue.put = lambda item: call_order.append("put")
+
+    #         executor._process_workloads([workload])
+
+    #         assert call_order == ["read_results", "put"]
+    #         assert workload.key not in executor.queued_tasks
+    #         assert workload.key in executor.running
+    #     finally:
+    #         executor.end()
+
+    def test_process_workloads_drains_results_before_put(self):
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor._unread_messages = multiprocessing.Value("I", 0)
+        executor._check_workers = mock.MagicMock(spec=executor._check_workers)
+
+        call_order = []
+        workload = _make_task_workload()
+        executor.queued_tasks[workload.key] = workload
+
+        executor._read_results = lambda: call_order.append("read_results")
+        executor.activity_queue.put = lambda item: call_order.append("put")
+
+        executor._process_workloads([workload])
+
+        assert call_order == ["read_results", "put"]
+        assert workload.key not in executor.queued_tasks
+
+    def test_put_workload_drains_results_while_put_is_blocked(self):
+        """A put blocked on a full activity pipe must not stop the result queue from being drained."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
+        put_started = threading.Event()
+        drained_during_put = threading.Event()
+
+        def _put_blocked_until_drained(_workload):
+            put_started.set()
+            if not drained_during_put.wait(timeout=10):
+                raise TimeoutError("result queue was not drained while the put was blocked")
+
+        executor.activity_queue.put.side_effect = _put_blocked_until_drained
+        executor._read_results = mock.MagicMock(
+            side_effect=lambda: put_started.is_set() and drained_during_put.set()
+        )
+
+        executor._put_workload(_make_task_workload())
+
+        assert drained_during_put.is_set()
+
+    def test_put_workload_keeps_draining_until_put_completes_when_interrupted(self):
+        """An interruption during a blocked put must not abandon the writer that end() would queue behind."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
+        drains = []
+        put_finished = threading.Event()
+
+        def _put_blocked_until_drained_twice(_workload):
+            deadline = time.monotonic() + 10
+            while len(drains) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            put_finished.set()
+
+        def _read_results():
+            drains.append(None)
+            if len(drains) == 1:
+                raise SystemExit(1)
+
+        executor.activity_queue.put.side_effect = _put_blocked_until_drained_twice
+        executor._read_results = mock.MagicMock(spec=executor._read_results, side_effect=_read_results)
+
+        with pytest.raises(SystemExit):
+            executor._put_workload(_make_task_workload())
+
+        assert put_finished.is_set()
+        assert len(drains) >= 2
+
+    @mock.patch.object(threading.Thread, "start", autospec=True)
+    def test_put_workload_keeps_draining_when_interrupted_while_starting_the_writer(self, mock_start):
+        """An interruption raised while the writer is starting must not skip the drain either."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
+        drains = []
+        put_finished = threading.Event()
+
+        def _put_blocked_until_drained(_workload):
+            deadline = time.monotonic() + 10
+            while not drains and time.monotonic() < deadline:
+                time.sleep(0.01)
+            put_finished.set()
+
+        executor.activity_queue.put.side_effect = _put_blocked_until_drained
+        executor._read_results = mock.MagicMock(
+            spec=executor._read_results, side_effect=lambda: drains.append(None)
+        )
+
+        def _start_then_interrupt(thread):
+            _ORIGINAL_THREAD_START(thread)
+            raise SystemExit(1)
+
+        mock_start.side_effect = _start_then_interrupt
+
+        with pytest.raises(SystemExit):
+            executor._put_workload(_make_task_workload())
+
+        assert put_finished.is_set()
+        assert drains
+
+    def test_put_workload_reraises_interruption_when_no_worker_can_take_the_put(self):
+        """Without a live worker the blocked write can never complete, so the interruption is re-raised."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor.workers = {}
+        executor._unread_messages = multiprocessing.Value("I", 0)
+        release_put = threading.Event()
+        put_done = threading.Event()
+
+        def _put_blocked_until_released(_workload):
+            release_put.wait(timeout=10)
+            put_done.set()
+
+        executor.activity_queue.put.side_effect = _put_blocked_until_released
+        executor._read_results = mock.MagicMock(
+            spec=executor._read_results, side_effect=[SystemExit(1), *[None] * 1000]
+        )
+
+        try:
+            with pytest.raises(SystemExit):
+                executor._put_workload(_make_task_workload())
+            assert not put_done.is_set()
+        finally:
+            release_put.set()
+
+    def test_put_workload_returns_put_error(self):
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        error = ValueError("unpicklable")
+        executor.activity_queue.put.side_effect = error
+
+        assert executor._put_workload(_make_task_workload()) is error
+
+    @pytest.mark.parametrize(
+        ("earlier_dispatches", "still_running"),
+        [
+            pytest.param(0, False, id="no-earlier-dispatch"),
+            pytest.param(1, True, id="earlier-dispatch-still-running"),
+        ],
+    )
+    def test_process_workloads_undoes_dispatch_when_put_fails(self, earlier_dispatches, still_running):
+        """A failed put undoes only its own dispatch, so an earlier dispatch of the same key stays running."""
+        executor = LocalExecutor(parallelism=1)
+        executor.workers = {}
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor.activity_queue.put.side_effect = ValueError("unpicklable")
+        executor._read_results = mock.MagicMock(spec=executor._read_results)
+        executor._unread_messages = multiprocessing.Value("I", 0)
+        executor._check_workers = mock.MagicMock(spec=executor._check_workers)
+        workload = _make_task_workload()
+        key = workload.key
+        executor.queued_tasks[key] = workload
+        if earlier_dispatches:
+            executor.running.add(key)
+
+        with pytest.raises(ValueError, match="unpicklable"):
+            executor._process_workloads([workload])
+
+        assert (key in executor.running) is still_running
+        assert executor.queued_tasks[key] is workload
+        assert executor._unread_messages.value == 0
+
+    def test_process_workloads_counts_workload_before_put(self):
+        """A worker decrements the count when it takes the message, so it must be counted first."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor._read_results = mock.MagicMock(spec=executor._read_results)
+        executor._unread_messages = multiprocessing.Value("I", 0)
+        executor._check_workers = mock.MagicMock(spec=executor._check_workers)
+        workload = _make_task_workload()
+        executor.queued_tasks[workload.key] = workload
+        counted_at_put = []
+        executor.activity_queue.put.side_effect = lambda _workload: counted_at_put.append(
+            executor._unread_messages.value
+        )
+
+        executor._process_workloads([workload])
+
+        assert counted_at_put == [1]
+
+    def test_put_workload_spawns_workers_up_to_parallelism_while_one_is_busy(self):
+        """A busy worker must not stop more workers from being spawned while a put is blocked."""
+        executor = LocalExecutor(parallelism=2)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor._read_results = mock.MagicMock(spec=executor._read_results)
+        busy_worker = mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})
+        executor.workers = {1: busy_worker}
+        second_worker_started = threading.Event()
+
+        def _spawn_worker():
+            executor.workers = {
+                1: busy_worker,
+                2: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True}),
+            }
+            second_worker_started.set()
+
+        executor._check_workers = mock.MagicMock(spec=executor._check_workers, side_effect=_spawn_worker)
+        executor.activity_queue.put.side_effect = lambda _workload: second_worker_started.wait(timeout=10)
+
+        assert executor._put_workload(_make_task_workload()) is None
+
+        assert second_worker_started.is_set()
+
+    def test_put_workload_spawns_a_worker_when_none_is_alive(self):
+        """With no live worker the blocked put can never complete, so workers are spawned while it waits."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor._read_results = mock.MagicMock(spec=executor._read_results)
+        executor.workers = {}
+        worker_started = threading.Event()
+
+        def _spawn_worker():
+            executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
+            worker_started.set()
+
+        executor._check_workers = mock.MagicMock(spec=executor._check_workers, side_effect=_spawn_worker)
+        executor.activity_queue.put.side_effect = lambda _workload: worker_started.wait(timeout=10)
+
+        assert executor._put_workload(_make_task_workload()) is None
+
+        assert worker_started.is_set()
+
+    def test_process_workloads_registers_running_before_put(self):
+        """A result read while the put is in flight is dropped unless the key is already running."""
+        executor = LocalExecutor(parallelism=1)
+        executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
+        executor._read_results = mock.MagicMock(spec=executor._read_results)
+        executor._unread_messages = multiprocessing.Value("I", 0)
+        executor._check_workers = mock.MagicMock(spec=executor._check_workers)
+        workload = _make_task_workload()
+        key = workload.key
+        executor.queued_tasks[key] = workload
+        running_at_put = []
+        executor.activity_queue.put.side_effect = lambda _workload: running_at_put.append(
+            key in executor.running
+        )
+
+        executor._process_workloads([workload])
+
+        assert running_at_put == [True]
