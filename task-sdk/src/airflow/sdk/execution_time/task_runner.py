@@ -1025,6 +1025,7 @@ def parse(what: StartupDetails, log: Logger) -> RuntimeTaskInstance:
         load_op_links=False,
         bundle_path=bundle_instance.path,
         bundle_name=bundle_info.name,
+        validate_executors=False,    # flag added
     )
     dag_file_parse_ms = int((time.monotonic() - dag_file_parse_start) * 1000)
     if TYPE_CHECKING:
@@ -1546,7 +1547,7 @@ def _run_task_and_map_outcome(
         if pid != parent_pid:
             return
 
-if hasattr(ti.task, "on_kill"):
+        if hasattr(ti.task, "on_kill"):
             try:
                 log.info("Executing on_kill() for task %s on termination signal", ti.task_id)
                 ti.task.on_kill()
