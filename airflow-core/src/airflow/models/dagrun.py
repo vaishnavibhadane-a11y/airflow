@@ -465,8 +465,8 @@ class DagRun(Base, LoggingMixin):
     def dag_versions(self) -> list[DagVersion]:
         """Return the DAG versions associated with the TIs of this DagRun."""
         # when the dag is in a versioned bundle, we keep the dag version fixed
-        if self.bundle_version:
-            return [self.created_dag_version] if self.created_dag_version is not None else []
+        # if self.bundle_version:
+        #     return [self.created_dag_version] if self.created_dag_version is not None else []
 
         if self._prefetched_dag_version_ids is not None:
             dag_version_objects = list(self._prefetched_dag_version_ids.values())
@@ -671,7 +671,6 @@ class DagRun(Base, LoggingMixin):
             .join(DagModel, DagModel.dag_id == cls.dag_id)
             .join(BackfillDagRun, BackfillDagRun.dag_run_id == DagRun.id, isouter=True)
             .where(
-                DagModel.is_paused == false(),
                 DagModel.is_stale == false(),
             )
             .order_by(
@@ -751,8 +750,12 @@ class DagRun(Base, LoggingMixin):
                 # capacity for 1.  this could be improved.
                 coalesce(running_drs.c.num_running, text("0"))
                 < coalesce(Backfill.max_active_runs, DagModel.max_active_runs),
-                # don't set paused dag runs as running
-                not_(coalesce(cast("ColumnElement[bool]", Backfill.is_paused), False)),
+                # don't set runs of a paused backfill as running, unless the backfill has
+                # completed: a completed backfill can't be unpaused, so its pause no longer applies
+                or_(
+                    not_(coalesce(cast("ColumnElement[bool]", Backfill.is_paused), False)),
+                    Backfill.completed_at.is_not(None),
+                ),
             )
             .order_by(
                 # ordering by backfill sort ordinal first ensures that backfill dag runs
@@ -1265,16 +1268,19 @@ class DagRun(Base, LoggingMixin):
                 )
 
             if dag.deadline:
-                # The dagrun has succeeded.  If there were any Deadlines for it which were not breached, they are no longer needed.
-                deadline_alerts = [
-                    DeadlineAlertModel.get_by_id(alert_id, session=session) for alert_id in dag.deadline
-                ]
-
-                if any(
-                    deadline_alert.reference_class in SerializedReferenceModels.TYPES.DAGRUN
-                    for deadline_alert in deadline_alerts
-                ):
-                    Deadline.prune_deadlines(session=session, conditions={DagRun.id: self.id})
+                raw_deadlines = dag.deadline if isinstance(dag.deadline, (list, tuple, set)) else [dag.deadline]
+                alert_ids = [alert_id for alert_id in raw_deadlines if isinstance(alert_id, int)]
+                if alert_ids:
+                    deadline_alerts = [
+                        DeadlineAlertModel.get_by_id(alert_id, session=session)
+                        for alert_id in alert_ids
+                    ]
+                    if any(
+                        deadline_alert
+                        and deadline_alert.reference_class in SerializedReferenceModels.TYPES.DAGRUN
+                        for deadline_alert in deadline_alerts
+                    ):
+                        Deadline.prune_deadlines(session=session, conditions={DagRun.id: self.id})
 
         # if *all tasks* are deadlocked, the run failed
         elif unfinished.should_schedule and not are_runnable_tasks:

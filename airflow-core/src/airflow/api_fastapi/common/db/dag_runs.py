@@ -64,6 +64,7 @@ def eager_load_dag_run_for_list() -> tuple[LoaderOption, ...]:
         joinedload(DagRun.dag_model),
         joinedload(DagRun.dag_run_note),
         joinedload(DagRun.created_dag_version).joinedload(DagVersion.bundle),
+        joinedload(DagRun.created_dag_version).joinedload(DagVersion.serialized_dag),
     )
 
 

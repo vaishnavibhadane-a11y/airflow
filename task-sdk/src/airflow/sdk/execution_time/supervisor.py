@@ -174,7 +174,7 @@ if TYPE_CHECKING:
     from airflow.sdk.definitions.connection import Connection
     from airflow.sdk.types import RuntimeTaskInstanceProtocol as RuntimeTI
 
-__all__ = ["ActivitySubprocess", "WatchedSubprocess", "supervise", "supervise_task"]
+__all__ = ["ActivitySubprocess", "CallbackSubprocess", "WatchedSubprocess", "supervise", "supervise_task"]
 
 log: FilteringBoundLogger = structlog.get_logger(logger_name="supervisor")
 
@@ -252,6 +252,12 @@ def _subprocess_main():
     from airflow.sdk.execution_time.task_runner import main
 
     main()
+
+
+def _callback_subprocess_main():
+    from airflow.sdk.execution_time.callback_runner import _main
+
+    _main()
 
 
 def _reset_signals():
@@ -531,7 +537,9 @@ def _child_exec_main():
     # log_fd=0 tells _fork_main to skip structured log channel setup.
     # Signal to the task runner to request it via ResendLoggingFD after startup.
     os.environ["_AIRFLOW_FORK_EXEC"] = "1"
-    _fork_main(child_requests, child_stdout, child_stderr, 0, _subprocess_main)
+    target_name = os.environ.get("_AIRFLOW_EXEC_TARGET", "_subprocess_main")
+    target = _callback_subprocess_main if target_name == "_callback_subprocess_main" else _subprocess_main
+    _fork_main(child_requests, child_stdout, child_stderr, 0, target)
 
 
 class NeverRaised(Exception):
@@ -590,7 +598,7 @@ class PsutilTracker(ProcessTracker):
     def send_signal(self, s: signal.Signals) -> None:
         self._impl.send_signal(s)
 
-    def wait(self, timeout: float | None) -> int:
+    def wait(self, timeout: float | None = None) -> int:
         return self._impl.wait(timeout)
 
 
@@ -654,6 +662,7 @@ class WatchedSubprocess:
 
     start_time: float = attrs.field(factory=time.monotonic)
     """The start time of the child process."""
+    _stopped: bool = attrs.field(default=False, init=False)
 
     @classmethod
     def start(
@@ -682,9 +691,9 @@ class WatchedSubprocess:
             ``os.killpg``. Task execution opts in; DAG processor and triggerer
             keep the supervisor's process group and are signalled directly.
         """
-        if use_exec and target is not _subprocess_main:
+        if use_exec and target not in (_subprocess_main, _callback_subprocess_main):
             raise ValueError(
-                f"use_exec=True is only supported with target=_subprocess_main; got target={target!r}"
+                f"use_exec=True is only supported with importable targets (_subprocess_main, _callback_subprocess_main); got target={target!r}"
             )
         # Create socketpairs/"pipes" to connect to the stdin and out from the subprocess
         child_stdout, read_stdout = socketpair()
@@ -726,6 +735,7 @@ class WatchedSubprocess:
                     # dup2 copies the socketpairs onto FDs 0/1/2; os.dup2 clears
                     # FD_CLOEXEC on the destination FDs, so they survive exec.
                     # The log channel is requested later via ResendLoggingFD.
+                    os.environ["_AIRFLOW_EXEC_TARGET"] = target.__name__
                     os.dup2(child_requests.fileno(), 0)
                     os.dup2(child_stdout.fileno(), 1)
                     os.dup2(child_stderr.fileno(), 2)
@@ -1373,6 +1383,7 @@ def _remote_logging_conn(client: Client):
 class ActivitySubprocess(WatchedSubprocess):
     client: Client
     """The HTTP client to use for communication with the API server."""
+    _wait_completed: bool = attrs.field(default=False, init=False)
 
     _terminal_state: str | None = attrs.field(default=None, init=False)
     _final_state: str | None = attrs.field(default=None, init=False)
@@ -1403,6 +1414,7 @@ class ActivitySubprocess(WatchedSubprocess):
     _task_end_time_monotonic: float | None = attrs.field(default=None, init=False)
     _rendered_map_index: str | None = attrs.field(default=None, init=False)
 
+    _timeout_deadline: float | None = attrs.field(default=None, init=False)
     decoder: ClassVar[TypeAdapter[ToSupervisor]] = TypeAdapter(ToSupervisor)
 
     ti: RuntimeTI | None = None
@@ -1443,6 +1455,23 @@ class ActivitySubprocess(WatchedSubprocess):
         )
         return proc
 
+    def _handle_execution_timeout_if_needed(self) -> None:
+        """Check if execution timeout has passed and terminate the child process group."""
+        if self._timeout_deadline and time.monotonic() > self._timeout_deadline:
+            log.error(
+                "Task execution timed out after %s. Forcibly terminating process.",
+                getattr(self.ti, "execution_timeout", "unknown"),
+            )
+            self.kill(signal.SIGTERM, force=True)
+            self._timeout_deadline = None
+
+    def _execution_timeout_due_in(self) -> float:
+        """Return seconds remaining until execution timeout."""
+        if self._timeout_deadline is None:
+            return float("inf")
+
+        return max(0.0, self._timeout_deadline - time.monotonic())
+
     def _on_child_started(
         self,
         *,
@@ -1460,6 +1489,12 @@ class ActivitySubprocess(WatchedSubprocess):
             ti_context = self.client.task_instances.start(ti.id, self.pid, datetime.now(tz=timezone.utc))
             self._should_retry = ti_context.should_retry
             self._last_successful_heartbeat = time.monotonic()
+
+            if getattr(self.ti, "execution_timeout", None):
+                self._timeout_deadline = time.monotonic() + self.ti.execution_timeout.total_seconds()
+            else:
+                self._timeout_deadline = None
+
         except Exception:
             # On any error kill that subprocess!
             self.kill(signal.SIGKILL)
@@ -1490,8 +1525,40 @@ class ActivitySubprocess(WatchedSubprocess):
             log.debug("Couldn't send startup message to Subprocess - it died very early", pid=self.pid)
 
     def wait(self) -> int:
-        if self._exit_code is not None:
+        if self._wait_completed and self._exit_code is not None:
             return self._exit_code
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+
+        def _forward_signal(signum, frame):
+            log.info(
+                "Received signal, forwarding to task subprocess",
+                signal=signal.Signals(signum).name,
+                pid=self.pid,
+            )
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, signum)
+
+        signal.signal(signal.SIGTERM, _forward_signal)
+        signal.signal(signal.SIGINT, _forward_signal)
+
+        try:
+            self._monitor_subprocess()
+        finally:
+            self.selector.close()
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+
+        self._exit_code = self._exit_code if self._exit_code is not None else 1
+
+        try:
+            self.update_task_state_if_needed()
+        finally:
+            self._wait_completed = True
+            self._upload_logs()
+
+        return self._exit_code
 
         # Forward termination signals to the task subprocess so the operator's
         # on_kill() hook runs on graceful shutdown (e.g. K8s pod SIGTERM).
@@ -1642,6 +1709,7 @@ class ActivitySubprocess(WatchedSubprocess):
         - Sends heartbeats to ensure the process is alive and checks if the subprocess has exited.
         """
         while self._exit_code is None or self._open_sockets:
+            self._handle_execution_timeout_if_needed()
             last_heartbeat_ago = time.monotonic() - self._last_successful_heartbeat
             # Monitor the task to see if it's done. Wait in a syscall (`select`) for as long as possible
             # so we notice the subprocess finishing as quick as we can.
@@ -1651,6 +1719,7 @@ class ActivitySubprocess(WatchedSubprocess):
                     # Ensure we heartbeat _at most_ 75% through the task instance heartbeat timeout time
                     HEARTBEAT_TIMEOUT - last_heartbeat_ago * 0.75,
                     MIN_HEARTBEAT_INTERVAL,
+                    self._execution_timeout_due_in(),
                 ),
             )
             # Block until events are ready or the timeout is reached
@@ -1676,8 +1745,6 @@ class ActivitySubprocess(WatchedSubprocess):
                 # We don't need to heartbeat if the process has shutdown, as we are just finishing of reading the
                 # logs
                 self._send_heartbeat_if_needed()
-
-                self._handle_process_overtime_if_needed()
 
     def _handle_process_overtime_if_needed(self):
         """Handle termination of auxiliary processes if the task exceeds the configured overtime."""
@@ -2079,15 +2146,22 @@ class InProcessTestSupervisor(ActivitySubprocess):
     stdin: socket = attrs.field(init=False)
 
     class _Client(Client):
-        def request(self, *args, **kwargs):
-            # Bypass the tenacity retries!
-            return super().request.__wrapped__(self, *args, **kwargs)  # type: ignore[attr-defined]
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Prevent long retry backoffs during tests.
+            self._api_retries = 1
 
+    def request(self, *args, **kwargs):
+        req = super().request
+        if hasattr(req, "__wrapped__"):
+            return req.__wrapped__(self, *args, **kwargs)
+        return req(*args, **kwargs)
+    
     def _check_subprocess_exit(
         self, raise_on_timeout: bool = False, expect_signal: None | int = None
     ) -> int | None:
-        # InProcessSupervisor has no subprocess, so we don't need to poll anything. This is called from
-        # _handle_socket_comms, so we need to override it
+        # InProcessSupervisor has no subprocess, so we don't need to poll anything.
+        # This is called from _handle_socket_comms.
         return None
 
     def _handle_socket_comms(self):
@@ -2529,7 +2603,7 @@ def _configure_logging(log_path: str, client: Client) -> tuple[FilteringBoundLog
 
     log_file = init_log_file(log_path)
 
-    json_logs = True
+    json_logs = conf.getboolean("logging", "structured_task_logs", fallback=True)
     if json_logs:
         log_file_descriptor = log_file.open("ab")
         underlying_logger: WrappedLogger = structlog.BytesLogger(cast("BinaryIO", log_file_descriptor))
@@ -2538,7 +2612,7 @@ def _configure_logging(log_path: str, client: Client) -> tuple[FilteringBoundLog
         underlying_logger = structlog.WriteLogger(cast("TextIO", log_file_descriptor))
 
     with _remote_logging_conn(client):
-        processors = logging_processors(json_output=json_logs)
+        processors = logging_processors(json_output=json_logs, colors=False)
     logger = structlog.wrap_logger(underlying_logger, processors=processors, logger_name="task").bind()
 
     return logger, log_file_descriptor
@@ -2689,3 +2763,55 @@ def supervise(**kwargs) -> int:
         stacklevel=2,
     )
     return supervise_task(**kwargs)
+
+
+@attrs.define(kw_only=True)
+class CallbackSubprocess(WatchedSubprocess):
+    """Subprocess manager dedicated to running task callbacks."""
+
+    callback_request: Any = attrs.field(default=None)
+    use_exec: bool = attrs.field(default=False)
+
+    def __init__(
+        self,
+        callback_request: Any = None,
+        use_exec: bool | None = None,
+        **kwargs: Any,
+    ):
+        if use_exec is None:
+            use_exec = conf.getboolean("core", "execute_tasks_new_python_interpreter", fallback=False)
+
+        kwargs.setdefault("id", getattr(callback_request, "id", UUID("00000000-0000-0000-0000-000000000000")))
+        kwargs.setdefault("pid", os.getpid())
+        s1, _ = socketpair()
+        kwargs.setdefault("stdin", s1)
+        kwargs.setdefault("process", PsutilTracker(psutil.Process()))
+        kwargs.setdefault("process_log", log)
+
+        super().__init__(**kwargs)
+        self.callback_request = callback_request
+        self.use_exec = use_exec
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        callback_request: Any = None,
+        logger: FilteringBoundLogger | None = None,
+        use_exec: bool | None = None,
+        **kwargs,
+    ) -> Self:
+        if use_exec is None:
+            use_exec = conf.getboolean("core", "execute_tasks_new_python_interpreter", fallback=False)
+
+        target = _callback_subprocess_main
+
+        kwargs.setdefault("id", getattr(callback_request, "id", UUID("00000000-0000-0000-0000-000000000000")))
+
+        return super().start(
+            target=target,
+            logger=logger,
+            use_exec=use_exec,
+            callback_request=callback_request,
+            **kwargs,
+        )

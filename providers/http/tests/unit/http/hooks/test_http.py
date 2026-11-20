@@ -370,6 +370,22 @@ class TestHttpHook:
             self.get_hook.run_with_advanced_retry(endpoint="v1/test", _retry_args=retry_args)
         assert self.get_hook._retry_obj.stop.max_attempt_number == mock_session_send.call_count
 
+    def test_run_and_check_logs_response_details(self, requests_mock, caplog):
+        
+        requests_mock.get(
+            "http://test:8080/v1/test",
+            status_code=200,
+            text='{"ok": true}',
+            reason="OK",
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            response = self.get_hook.run("v1/test")
+
+        assert response.status_code == 200
+        assert "GET http://test:8080/v1/test 200" in caplog.text
+
+
     def test_run_with_advanced_retry(self, requests_mock):
         requests_mock.get("http://test:8080/v1/test", status_code=200, reason="OK")
 
@@ -599,6 +615,14 @@ class TestHttpHook:
         [
             pytest.param("https://example.org", "/v1/test", "https://example.org/v1/test", id="both-set"),
             pytest.param("", "http://foo/bar/v1/test", "http://foo/bar/v1/test", id="only-endpoint"),
+            pytest.param("https://example.org/v1/","/users","https://example.org/v1/users",id="both-have-slashes",),
+            pytest.param("https://example.org/v1///","///users","https://example.org/v1/users",id="multiple-boundary-slashes",),
+            pytest.param("https://example.org/v1","users","https://example.org/v1/users",id="neither-has-slash",),
+            pytest.param("https://example.org/v1/","users","https://example.org/v1/users",id="base-has-slash",),
+            pytest.param("https://example.org/v1","/users","https://example.org/v1/users",id="endpoint-has-slash",),
+            pytest.param("https://example.org/v1//internal/","/users//details","https://example.org/v1//internal/users//details",id="preserve-internal-slashes",),
+            pytest.param("https://example.org/v1/","","https://example.org/v1/",id="empty-endpoint",),
+            pytest.param("","","",id="both-empty",),
         ],
     )
     def test_url_from_endpoint(self, base_url: str, endpoint: str, expected_url: str):

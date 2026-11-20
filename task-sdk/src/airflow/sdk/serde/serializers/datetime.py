@@ -70,6 +70,9 @@ def deserialize(cls: type, version: int, data: dict | str) -> datetime.date | da
 
     from pendulum import Date, DateTime
 
+    if version > __version__:
+        raise TypeError(f"serialized {version} of {qualname(cls)} > {__version__}")
+
     tz: datetime.tzinfo | None = None
     if isinstance(data, dict) and TIMEZONE in data:
         if version == 1:
@@ -104,7 +107,7 @@ def deserialize(cls: type, version: int, data: dict | str) -> datetime.date | da
     if cls is DateTime and isinstance(data, dict):
         return DateTime.fromtimestamp(float(data[TIMESTAMP]), tz=tz)
 
-    if cls is datetime.timedelta and isinstance(data, str | float):
+    if cls is datetime.timedelta and isinstance(data, str | float | int):
         return datetime.timedelta(seconds=float(data))
 
     if cls is Date and isinstance(data, str):

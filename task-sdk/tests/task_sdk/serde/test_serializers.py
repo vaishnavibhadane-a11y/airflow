@@ -119,6 +119,23 @@ class TestSerializers:
             assert input_obj.timestamp() == deserialized_obj.timestamp()
 
     @pytest.mark.parametrize(
+        "data",
+        [
+            pytest.param(2700, id="int"),
+            pytest.param(2700.0, id="float"),
+            pytest.param("2700.0", id="str"),
+        ],
+    )
+    def test_timedelta_accepts_numeric_payloads(self, data):
+        """JSON round-trips may narrow a whole-number interval to an int, which must still load."""
+        serialized_timedelta = {
+            CLASSNAME: "datetime.timedelta",
+            VERSION: 2,
+            DATA: data,
+        }
+        assert deserialize(serialized_timedelta) == datetime.timedelta(minutes=45)
+
+    @pytest.mark.parametrize(
         ("tz_input", "expected_tz_name"),
         [
             pytest.param("UTC", "UTC", id="utc"),
@@ -145,6 +162,35 @@ class TestSerializers:
         # Assert that it's serializable with the new format for ambiguous timezones
         if tz_input in ["EDT", "CDT", "MDT", "PDT"]:
             assert deserialize(serialize(deserialized_dt)) == deserialized_dt
+
+    @pytest.mark.parametrize(
+        ("klass", "version", "payload", "msg"),
+        [
+            (
+                datetime.timedelta,
+                999,
+                60.0,
+                r"serialized 999 of datetime\.timedelta > 2",
+            ),
+        ],
+    )
+
+    def test_datetime_deserialize_errors(self, klass, version, payload, msg):
+        from airflow.sdk.serde.serializers.datetime import deserialize
+
+        with pytest.raises(TypeError, match=msg):
+            deserialize(klass, version, payload)
+
+
+    def test_datetime_deserialize_newer_version(self):
+        from airflow.sdk.serde import deserialize as serde_deserialize
+        from airflow.sdk.serde import serialize as serde_serialize
+
+        payload = serde_serialize(datetime.timedelta(seconds=60))
+        payload["__version__"] = 999
+
+        with pytest.raises(TypeError, match=r"serialized 999 of datetime\.timedelta > 2"):
+            serde_deserialize(payload)
 
     def test_deserialize_legacy_datetime_bare_timestamp(self):
         """Legacy BaseSerialization stored datetimes as ``{"__type": "datetime", "__var": <utc ts>}``.
@@ -723,6 +769,34 @@ class TestSerializers:
         deserialized = deserialize(serialized)
         assert isinstance(deserialized, uuid.UUID)
         assert uuid_value == deserialized
+
+    @pytest.mark.parametrize(
+        ("klass", "version", "payload", "msg"),
+        [
+            (
+                uuid.UUID,
+                999,
+                "12345678-1234-5678-1234-567812345678",
+                r"serialized 999 of uuid\.UUID > 1",
+            ),
+        ],
+    )
+    def test_uuid_deserialize_errors(self, klass, version, payload, msg):
+        from airflow.sdk.serde.serializers.uuid import deserialize
+
+        with pytest.raises(TypeError, match=msg):
+            deserialize(klass, version, payload)
+
+
+    def test_uuid_deserialize_newer_version(self):
+        from airflow.sdk.serde import deserialize as serde_deserialize
+        from airflow.sdk.serde import serialize as serde_serialize
+
+        payload = serde_serialize(uuid.UUID("12345678-1234-5678-1234-567812345678"))
+        payload["__version__"] = 999
+
+        with pytest.raises(TypeError, match=r"serialized 999 of uuid\.UUID > 1"):
+            serde_deserialize(payload)
 
     def test_serde_serialize_recursion_limit(self):
         depth = MAX_RECURSION_DEPTH

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from sqlalchemy import (
-    CTE,
+    Subquery,
     Text,
     and_,
     case,
@@ -648,7 +648,6 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 .join(TI.dag_run)
                 .where(DR.state == DagRunState.RUNNING)
                 .join(TI.dag_model)
-                .where(~DM.is_paused)
                 .where(TI.state == TaskInstanceState.SCHEDULED)
                 .where(DM.bundle_name.is_not(None))
                 .join(
@@ -662,7 +661,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 .where(
                     func.coalesce(dr_task_concurrency_subquery.c.task_per_dr_count, 0) < DM.max_active_tasks
                 )
-                .order_by(-TI.priority_weight, DR.logical_date, TI.map_index)
+                .order_by(-TI.priority_weight, func.coalesce(DR.logical_date, DR.run_after), TI.map_index)
             )
 
             # Starvation filters should be applied before computing the row_num based on the
@@ -696,7 +695,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     DM.max_active_tasks.label("dr_max_active_tasks"),
                     # Create columns for the order_by checks here for sqlite.
                     TI.priority_weight.label("priority_weight_for_ordering"),
-                    DR.logical_date.label("logical_date_for_ordering"),
+                    func.coalesce(DR.logical_date, DR.run_after).label("logical_date_for_ordering"),
                     TI.map_index.label("map_index_for_ordering"),
                 )
             ).subquery()
@@ -719,7 +718,17 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ranked_query.c.logical_date_for_ordering,
                     ranked_query.c.map_index_for_ordering,
                 )
-                .options(selectinload(TI.dag_model))
+                .options(
+                    selectinload(TI.dag_model),
+                    joinedload(TI.dag_run).load_only(
+                        DagRun.id,
+                        DagRun.dag_id,
+                        DagRun.run_id,
+                        DagRun.state,
+                        DagRun.bundle_version,
+                        DagRun.created_dag_version_id,
+                    ),
+                )
             )
 
             query = query.limit(max_tis)
@@ -1479,15 +1488,21 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 TaskInstanceState.RUNNING,
                 TaskInstanceState.RESTARTING,
             )
+
             ti_requeued = (
                 ti.queued_by_job_id != job_id  # Another scheduler has queued this task again
                 or executor.has_task(ti)  # This scheduler has this task already
                 or (
                     # Resume-after-defer: trigger moved TI to scheduled (next_method set) before we saw the
                     # executor success from the defer exit for the same try_number.
-                    ti.state == TaskInstanceState.SCHEDULED
+                    ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
                     and state == TaskInstanceState.SUCCESS
                     and ti.next_method is not None
+                )
+                or (
+                    ti.state == TaskInstanceState.RUNNING
+                    and state == TaskInstanceState.SUCCESS
+                    and ti.next_method is None
                 )
             )
 
@@ -2756,6 +2771,19 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ),
                 )
 
+            if dag_run.bundle_version is not None and dag_run.created_dag_version_id is None:
+                self.log.error(
+                    "Queued DagRun '%s' for DAG '%s' has an unresolvable pinned version "
+                    "(bundle_version=%s, created_dag_version_id=None); marking run as failed",
+                    dag_run.run_id,
+                    dag_run.dag_id,
+                    dag_run.bundle_version,
+                )
+                dag_run.set_state(DagRunState.FAILED)
+                
+               
+            dag = dag_run.dag = cached_get_dag(dag_run)
+
         # cache saves time during scheduling of many dag_runs for same dag
         cached_get_dag: Callable[[DagRun], SerializedDAG | None] = lru_cache()(
             partial(self.scheduler_dag_bag.get_dag_for_run, session=session)
@@ -2868,7 +2896,20 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 default=None,
             )
             for task_instance in unfinished_task_instances:
-                task_instance.state = TaskInstanceState.SKIPPED
+                # Check if call_on_kill_on_dagrun_timeout is enabled on DAG or Task
+                task_obj = dag.get_task(task_instance.task_id) if dag.has_task(task_instance.task_id) else None
+                should_call_on_kill = getattr(
+                    dag, "call_on_kill_on_dagrun_timeout", True
+                ) or getattr(task_obj, "call_on_kill_on_dagrun_timeout", False)
+
+                if should_call_on_kill and task_instance.state == TaskInstanceState.RUNNING:
+                    task_instance.state = TaskInstanceState.FAILED
+                    # Dispatch termination request to the excutor to trigger local on_kill() on worker
+                    if hasattr(self.job, "executor") and self.job.executor:
+                        self.job.executor.terminate(task_instance)
+                else:
+                    task_instance.state = TaskInstanceState.SKIPPED
+
                 session.merge(task_instance)
             session.flush()
             self.log.info("Run %s of %s has timed-out", dag_run.run_id, dag_run.dag_id)
@@ -3723,15 +3764,15 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             .group_by(AssetModel.id)
         )
 
-        orphan_query = asset_reference_query.having(orphaned).cte()
-        activate_query = asset_reference_query.having(~orphaned).cte()
+        orphan_query = asset_reference_query.having(orphaned).subquery()
+        activate_query = asset_reference_query.having(~orphaned).subquery()
 
         self._orphan_unreferenced_assets(orphan_query, session=session)
         self._activate_referenced_assets(activate_query, session=session)
         self._cleanup_orphaned_asset_state_store(session=session)
 
     @staticmethod
-    def _orphan_unreferenced_assets(assets_query: CTE, *, session: Session) -> None:
+    def _orphan_unreferenced_assets(assets_query: Subquery, *, session: Session) -> None:
         deleted_orphaned_assets = session.execute(
             delete(AssetActive).where(
                 exists().where(
@@ -3743,7 +3784,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         stats.gauge("asset.orphaned", max(getattr(deleted_orphaned_assets, "rowcount", 0), 0))
 
     @staticmethod
-    def _activate_referenced_assets(assets_query: CTE, *, session: Session) -> None:
+    def _activate_referenced_assets(assets_query: Subquery, *, session: Session) -> None:
         active_assets_query = select(AssetActive.name, AssetActive.uri).join(
             assets_query,
             and_(AssetActive.name == assets_query.c.name, AssetActive.uri == assets_query.c.uri),

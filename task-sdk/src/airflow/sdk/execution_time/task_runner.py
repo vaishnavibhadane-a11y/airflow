@@ -1546,7 +1546,13 @@ def _run_task_and_map_outcome(
         if pid != parent_pid:
             return
 
-        ti.task.on_kill()
+if hasattr(ti.task, "on_kill"):
+            try:
+                log.info("Executing on_kill() for task %s on termination signal", ti.task_id)
+                ti.task.on_kill()
+            except Exception as e:
+                log.error("Error executing on_kill() for task %s: %s", ti.task_id, e)
+        raise AirflowTaskTerminated("Task process received SIGTERM")
 
     signal.signal(signal.SIGTERM, _on_term)
 
@@ -2260,7 +2266,7 @@ def _render_map_index(context: Context, ti: RuntimeTaskInstance, log: Logger) ->
         return None
     log.debug("Rendering map_index_template", template_length=len(template))
     jinja_env = ti.task.dag.get_template_env()
-    rendered_map_index = jinja_env.from_string(template).render(context)
+    rendered_map_index = str(jinja_env.from_string(template).render(context))
     log.debug("Map index rendered", length=len(rendered_map_index))
     return rendered_map_index
 
@@ -2367,6 +2373,12 @@ def finalize(
         _run_task_state_change_callbacks(task, "on_retry_callback", context, log)
         try:
             get_listener_manager().hook.on_task_instance_failed(
+                previous_state=TaskInstanceState.RUNNING, task_instance=ti, error=error
+            )
+        except Exception:
+            log.exception("error calling listener")
+        try:
+            get_listener_manager().hook.on_task_instance_up_for_retry(
                 previous_state=TaskInstanceState.RUNNING, task_instance=ti, error=error
             )
         except Exception:

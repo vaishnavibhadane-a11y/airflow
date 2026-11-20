@@ -66,6 +66,21 @@ ARCHIVED_TABLES_FROM_DB_MIGRATIONS = [
     "_xcom_archive"  # Table created by the AF 2 -> 3.0.0 migration when the XComs had pickled values
 ]
 
+@dataclass(frozen=True)
+class _IndirectDagScope:
+    """
+    Describe how to scope a table to a DAG when it carries no direct dag_id.
+
+    :param fk_column: Foreign key column on this table referencing another table
+    :param referenced_table: The target table name containing dag_id
+    :param referenced_pk_column: Primary key column name on the referenced table (default 'id')
+    :param referenced_dag_id_column: DAG ID column name on the referenced table (default 'dag_id')
+    """
+
+    fk_column: str
+    referenced_table: str
+    referenced_pk_column: str = "id"
+    referenced_dag_id_column: str = "dag_id"
 
 @dataclass
 class _TableConfig:
@@ -103,9 +118,17 @@ class _TableConfig:
     dependent_tables: list[str] | None = None
     extra_filters: list[Any] | None = None
     skip_if_referenced: list[tuple[str, str]] | None = None
+    dag_id_scope: _IndirectDagScope | None = None
     referenced_pk_column: str = "id"
 
     def __post_init__(self):
+        if self.dag_id_scope is not None:
+            if self.dag_id_column_name is not None:
+                raise ValueError("Cannot specify both dag_id_column_name and dag_id_scope")
+            if self.dag_id_scope.fk_column not in (self.extra_columns or []):
+                raise ValueError(
+                    f"{self.table_name}: dag_id_scope requires adding {self.dag_id_scope.fk_column!r} to extra_columns."
+                )
         self.recency_column = column(self.recency_column_name)
         if self.dag_id_column_name is None:
             self.dag_id_column = None
@@ -153,6 +176,9 @@ config_list: list[_TableConfig] = [
         recency_column_name="last_parsed_time",
         dependent_tables=["dag_version", "deadline"],
         dag_id_column_name="dag_id",
+        # Deleting a Dag cascades to versions that surviving task instances may still pin.
+        skip_if_referenced=[("task_instance", "dag_id")],
+        referenced_pk_column="dag_id",
     ),
     _TableConfig(
         table_name="dag_run",
@@ -195,7 +221,12 @@ config_list: list[_TableConfig] = [
         recency_column_name="expires_at",
         dag_id_column_name="dag_id",
     ),
-    _TableConfig(table_name="task_reschedule", recency_column_name="start_date", dag_id_column_name="dag_id"),
+    _TableConfig(
+            table_name="task_reschedule",
+            recency_column_name="start_date",
+            extra_columns=["ti_id"],
+            dag_id_scope=_IndirectDagScope(fk_column="ti_id", referenced_table="task_instance"),
+        ),
     _TableConfig(table_name="xcom", recency_column_name="timestamp", dag_id_column_name="dag_id"),
     _TableConfig(table_name="_xcom_archive", recency_column_name="timestamp", dag_id_column_name="dag_id"),
     _TableConfig(
@@ -297,7 +328,14 @@ def _dump_table_to_file(*, target_table: str, file_path: str, export_format: str
 
 
 def _do_delete(
-    *, query: Select, orm_model: Base, skip_archive: bool, session: Session, batch_size: int | None
+    *,
+    query: Select,
+    orm_model: Base,
+    skip_archive: bool,
+    session: Session,
+    batch_size: int | None,
+    skip_if_referenced: list[tuple[str, str]] | None = None,
+    referenced_pk_column: str = "id",
 ) -> None:
     import itertools
     import re
@@ -349,17 +387,32 @@ def _do_delete(
             source_table = metadata.tables[orm_model.name]
             target_table = metadata.tables[target_table_name]
             logger.debug("rows moved; purging from %s", source_table.name)
+            delete_conditions = []
             if dialect_name == "sqlite":
                 pk_cols = source_table.primary_key.columns
-                delete = source_table.delete().where(
+                delete_conditions.append(
                     tuple_(*pk_cols).in_(
                         select(*[target_table.c[x.name] for x in source_table.primary_key.columns])
                     )
                 )
             else:
-                delete = source_table.delete().where(
+                delete_conditions.append(
                     and_(*[col == target_table.c[col.name] for col in source_table.primary_key.columns])
                 )
+
+            if skip_if_referenced:
+                source_pk_col = source_table.c[referenced_pk_column]
+                for referencing_table, fk_column in skip_if_referenced:
+                    referencing = table(referencing_table, column(fk_column))
+                    delete_conditions.append(
+                        ~select(literal(1))
+                        .select_from(referencing)
+                        .where(referencing.c[fk_column] == source_pk_col)
+                        .correlate(source_table)
+                        .exists()
+                    )
+
+            delete = source_table.delete().where(and_(*delete_conditions))
             logger.debug("delete statement:\n%s", delete.compile())
             session.execute(delete)
             session.commit()
@@ -419,6 +472,7 @@ def _build_query(
     clean_before_timestamp: DateTime,
     session: Session,
     dag_id_column=None,
+    dag_id_scope: _IndirectDagScope | None = None,
     dag_ids: list[str] | None = None,
     exclude_dag_ids: list[str] | None = None,
     extra_filters: list[Any] | None = None,
@@ -458,6 +512,23 @@ def _build_query(
             conditions.append(base_table_dag_id_col.in_(dag_ids))
         if exclude_dag_ids:
             conditions.append(base_table_dag_id_col.not_in(exclude_dag_ids))
+    elif (dag_ids or exclude_dag_ids) and dag_id_scope is not None:
+        fk_col = base_table.c[dag_id_scope.fk_column]
+        referenced = table(
+            dag_id_scope.referenced_table,
+            column(dag_id_scope.referenced_pk_column),
+            column(dag_id_scope.referenced_dag_id_column),
+        )
+
+        def _subquery_for(ids: list[str]):
+            return select(referenced.c[dag_id_scope.referenced_pk_column]).where(
+                referenced.c[dag_id_scope.referenced_dag_id_column].in_(ids)
+            )
+
+        if dag_ids:
+            conditions.append(fk_col.in_(_subquery_for(dag_ids)))
+        if exclude_dag_ids:
+            conditions.append(~fk_col.in_(_subquery_for(exclude_dag_ids)))
 
     if keep_last:
         max_date_col_name = "max_date_per_group"
@@ -489,6 +560,7 @@ def _cleanup_table(
     keep_last_group_by,
     clean_before_timestamp: DateTime,
     dag_id_column=None,
+    dag_id_scope=None,
     dag_ids=None,
     exclude_dag_ids=None,
     dry_run: bool = True,
@@ -508,6 +580,7 @@ def _cleanup_table(
         orm_model=orm_model,
         recency_column=recency_column,
         dag_id_column=dag_id_column,
+        dag_id_scope=dag_id_scope,
         dag_ids=dag_ids,
         exclude_dag_ids=exclude_dag_ids,
         keep_last=keep_last,
@@ -530,6 +603,8 @@ def _cleanup_table(
             skip_archive=skip_archive,
             session=session,
             batch_size=batch_size,
+            skip_if_referenced=skip_if_referenced,
+            referenced_pk_column=referenced_pk_column,
         )
 
     session.commit()

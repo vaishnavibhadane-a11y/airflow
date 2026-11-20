@@ -36,7 +36,7 @@ import pendulum
 import psutil
 import pytest
 import time_machine
-from sqlalchemy import delete, func, inspect, select, update
+from sqlalchemy import Delete, delete, func, inspect, select, update
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import joinedload
 
@@ -328,6 +328,69 @@ class TestSchedulerJob:
 
         _clean_db()
 
+
+
+    def test_queued_dagrun_with_unresolvable_pinned_version_is_failed(self, dag_maker, session):
+        with dag_maker(dag_id="test_unresolvable_pinned_run"):
+            EmptyOperator(task_id="mytask")
+
+        dag_run = dag_maker.create_dagrun(
+            run_type=DagRunType.MANUAL,
+            state=State.QUEUED,
+        )
+
+        dag_run.bundle_version = "0123456789abcdef"
+        dag_run.created_dag_version_id = None
+
+        session.merge(dag_run)
+        session.flush()
+
+        self.job_runner = SchedulerJobRunner(
+            job=Job(),
+            executors=[self.null_exec],
+        )
+
+        self.job_runner._start_queued_dagruns(session)
+        session.flush()
+
+        dag_run = session.scalars(
+            select(DagRun).where(DagRun.dag_id == "test_unresolvable_pinned_run")
+        ).one()
+
+        assert dag_run.state == State.FAILED
+
+
+    def test_queued_dagrun_without_pinned_version_keeps_fallback_behavior(self, dag_maker, session):
+        with dag_maker(dag_id="test_unpinned_run_fallback"):
+            EmptyOperator(task_id="mytask")
+
+        dag_run = dag_maker.create_dagrun(
+            run_type=DagRunType.MANUAL,
+            state=State.QUEUED,
+        )
+
+        # An unpinned run should continue to resolve using the existing fallback.
+        dag_run.bundle_version = None
+        dag_run.created_dag_version_id = None
+
+        session.merge(dag_run)
+        session.flush()
+
+        self.job_runner = SchedulerJobRunner(
+            job=Job(),
+            executors=[self.null_exec],
+        )
+
+        self.job_runner._start_queued_dagruns(session)
+        session.flush()
+
+        dag_run = session.scalars(
+            select(DagRun).where(DagRun.dag_id == "test_unpinned_run_fallback")
+        ).one()
+
+        assert dag_run.state == State.RUNNING
+
+
     @pytest.fixture(autouse=True)
     def set_instance_attrs(self) -> Generator:
         # Speed up some tests by not running the tasks, just look at what we
@@ -335,6 +398,48 @@ class TestSchedulerJob:
         self.null_exec: MockExecutor | None = MockExecutor()
         yield
         self.null_exec = None
+
+    def test_dagrun_timeout_triggers_on_kill(self, dag_maker, session):
+        """Test that when a DAG run times out, call_on_kill_on_dagrun_timeout triggers on_kill for tasks."""
+        with dag_maker(
+            dag_id="test_dagrun_timeout_on_kill",
+            dagrun_timeout=datetime.timedelta(seconds=1),
+            call_on_kill_on_dagrun_timeout=True,
+            session=session,
+        ):
+            task = BashOperator(
+                task_id="task1",
+                bash_command="sleep 10",
+            )
+
+        dr = dag_maker.create_dagrun(
+            state=DagRunState.RUNNING,
+            start_date=timezone.utcnow() - datetime.timedelta(seconds=10),
+            session=session,
+        )
+        
+        # Ensure dr is bound to session and flushed
+        dr = session.merge(dr)
+        
+        ti = dr.get_task_instance(task.task_id, session=session)
+        ti.state = TaskInstanceState.RUNNING
+        session.merge(ti)
+        session.commit()
+
+        scheduler_job = Job()
+        self.job_runner = SchedulerJobRunner(job=scheduler_job)
+        self.job_runner.executor = MockExecutor()
+
+        # Run scheduler step
+        self.job_runner._schedule_dag_run(dr, session)
+        session.commit()
+
+        # Re-fetch updated objects from session
+        dr_updated = session.get(DagRun, dr.id)
+        assert dr_updated.state == DagRunState.FAILED
+
+        ti_updated = session.get(TaskInstance, ti.id)
+        assert ti_updated.state == TaskInstanceState.FAILED
 
     @pytest.fixture
     def team_bundle(self, testing_team, testing_dag_bundle, session):
@@ -1582,6 +1687,49 @@ class TestSchedulerJob:
         session.flush()
         assert [ti.key for ti in res] == [tis[1].key]
         session.rollback()
+
+    def test_find_executable_task_instances_order_asset_triggered_run_after(self, dag_maker):
+        """
+        Asset-triggered dagruns have no logical_date, so run_after is the tiebreaker.
+        The task of the dagrun with the earliest run_after should be executed first.
+        """
+        dag_id_1 = "SchedulerJobTest.test_find_executable_task_instances_order_asset_triggered-a"
+        dag_id_2 = "SchedulerJobTest.test_find_executable_task_instances_order_asset_triggered-b"
+        task_id = "task-a"
+        session = settings.Session()
+        with dag_maker(dag_id=dag_id_1, max_active_tasks=16, session=session):
+            EmptyOperator(task_id=task_id)
+        dr1 = dag_maker.create_dagrun(
+            run_id="asset_triggered_later",
+            run_type=DagRunType.ASSET_TRIGGERED,
+            logical_date=None,
+            run_after=DEFAULT_DATE + timedelta(hours=1),
+        )
+
+        with dag_maker(dag_id=dag_id_2, max_active_tasks=16, session=session):
+            EmptyOperator(task_id=task_id)
+        dr2 = dag_maker.create_dagrun(
+            run_id="asset_triggered_earlier",
+            run_type=DagRunType.ASSET_TRIGGERED,
+            logical_date=None,
+            run_after=DEFAULT_DATE,
+        )
+
+        dr1 = session.merge(dr1, load=False)
+
+        scheduler_job = Job()
+        self.job_runner = SchedulerJobRunner(job=scheduler_job)
+
+        tis = dr1.task_instances + dr2.task_instances
+        for ti in tis:
+            ti.state = State.SCHEDULED
+            session.merge(ti)
+        session.flush()
+
+        res = self.job_runner._executable_task_instances_to_queued(max_tis=1, session=session)
+        session.flush()
+        assert [ti.key for ti in res] == [tis[1].key]
+        session.rollback()    
 
     def test_find_executable_task_instances_order_priority(self, dag_maker):
         dag_id_1 = "SchedulerJobTest.test_find_executable_task_instances_order_priority-a"
@@ -8454,6 +8602,74 @@ class TestSchedulerJob:
         assert asset in active
         assert asset not in orphaned
 
+    def test_asset_orphaning_delete_has_no_cte(self, dag_maker, session):
+        """MySQL-compatible backends such as Vitess reject a WITH clause in a DELETE statement."""
+        self.job_runner = SchedulerJobRunner(job=Job())
+
+        asset1 = Asset(uri="test://asset_1", name="test_asset_1", group="test_group")
+
+        with dag_maker(dag_id="assets-1", schedule=[asset1], session=session):
+            BashOperator(task_id="task", bash_command="echo 1")
+
+        self.job_runner._update_asset_orphanage(session=session)
+        session.flush()
+
+        with dag_maker(dag_id="assets-1", schedule=None, session=session):
+            BashOperator(task_id="task", bash_command="echo 1")
+
+        with mock.patch.object(
+            session, "execute", autospec=True, side_effect=session.execute
+        ) as mock_execute:
+            self.job_runner._update_asset_orphanage(session=session)
+        session.flush()
+
+        asset_active_deletes = [
+            call.args[0]
+            for call in mock_execute.call_args_list
+            if isinstance(call.args[0], Delete) and call.args[0].table == AssetActive.__table__
+        ]
+        assert len(asset_active_deletes) == 1
+        assert "WITH" not in str(asset_active_deletes[0].compile(dialect=mysql.dialect()))
+
+        orphaned, active = self._find_assets_activation(session)
+        assert active == []
+        assert orphaned == [asset1]
+
+
+    def test_asset_orphaning_delete_has_no_cte(self, dag_maker, session):
+        """MySQL-compatible backends such as Vitess reject a WITH clause in a DELETE statement."""
+        self.job_runner = SchedulerJobRunner(job=Job())
+
+        asset1 = Asset(uri="test://asset_1", name="test_asset_1", group="test_group")
+
+        with dag_maker(dag_id="assets-1", schedule=[asset1], session=session):
+            BashOperator(task_id="task", bash_command="echo 1")
+
+        self.job_runner._update_asset_orphanage(session=session)
+        session.flush()
+
+        with dag_maker(dag_id="assets-1", schedule=None, session=session):
+            BashOperator(task_id="task", bash_command="echo 1")
+
+        with mock.patch.object(
+            session, "execute", autospec=True, side_effect=session.execute
+        ) as mock_execute:
+            self.job_runner._update_asset_orphanage(session=session)
+        session.flush()
+
+        asset_active_deletes = [
+            call.args[0]
+            for call in mock_execute.call_args_list
+            if isinstance(call.args[0], Delete) and call.args[0].table == AssetActive.__table__
+        ]
+        assert len(asset_active_deletes) == 1
+        assert "WITH" not in str(asset_active_deletes[0].compile(dialect=mysql.dialect()))
+
+        orphaned, active = self._find_assets_activation(session)
+        assert active == []
+        assert orphaned == [asset1]
+
+
     def test_asset_orphaning_ignore_orphaned_assets(self, dag_maker, session):
         self.job_runner = SchedulerJobRunner(job=Job())
 
@@ -10116,8 +10332,10 @@ def test_schedule_dag_run_with_upstream_skip(dag_maker, session):
     assert tis[dummy1.task_id].state == State.SKIPPED
     assert tis[dummy2.task_id].state == State.SUCCESS
     # dummy3 should be skipped because dummy1 is skipped.
-    assert tis[dummy3.task_id].state == State.SKIPPED
-
+    assert tis[dummy3.task_id].state == State.SKIPPED    
+    
+    assert tis[dummy3.task_id].state == State.SKIPPED    
+    
     def test_start_queued_dagruns_uses_latest_max_active_runs_from_dag_model(self, dag_maker, session):
         """
         Test that _start_queued_dagruns uses max_active_runs from DagModel (via dag_run)

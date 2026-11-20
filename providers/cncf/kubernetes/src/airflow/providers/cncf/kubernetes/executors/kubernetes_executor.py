@@ -32,12 +32,14 @@ import time
 from collections import Counter, defaultdict
 from contextlib import suppress
 from datetime import datetime, timedelta
+from http.client import RemoteDisconnected
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any
 
 from deprecated import deprecated
 from kubernetes.dynamic import DynamicClient
 from sqlalchemy import select
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.executors.base_executor import BaseExecutor
@@ -115,6 +117,37 @@ class KubernetesExecutor(BaseExecutor):
         )
         self.completed: set[KubernetesResults] = set()
         self.create_pods_after: datetime | None = None
+
+    def _handle_infra_failure(self, key: TaskInstanceKey, termination_reason: str | None = None) -> None:
+        """Handle infrastructure failure by re-queuing the task without consuming retry attempts."""
+        self.log.warning(
+            "Handling infrastructure failure for task %s. Reason: %s. Re-queuing task.",
+            key,
+            termination_reason,
+        )
+        self.event_buffer[key] = TaskInstanceState.QUEUED, f"Infrastructure failure: {termination_reason}"
+
+    @staticmethod
+    def _is_pre_execution_failure(
+        state: TaskInstanceState | str | None,
+        ti_state: TaskInstanceState | None,
+        failure_details: dict[str, Any] | None,
+        excluded_container_reasons: frozenset[str],
+    ) -> bool:
+        try:
+            if state != TaskInstanceState.FAILED:
+                return False
+            if ti_state in (TaskInstanceState.RUNNING, TaskInstanceState.SUCCESS):
+                return False
+            if not failure_details:
+                return False
+
+            container_reason = failure_details.get("container_reason")
+            if container_reason and container_reason in excluded_container_reasons:
+                return False
+            return True
+        except Exception:
+            return False
 
     def _list_pods(self, query_kwargs):
         query_kwargs["header_params"] = {
@@ -463,6 +496,26 @@ class KubernetesExecutor(BaseExecutor):
                         key = task.key
                         self.fail(key, e)
                         self.task_publish_retries.pop(key, None)
+                except (ProtocolError, RemoteDisconnected, ConnectionError, ReadTimeoutError) as e:
+                    retries = self.task_publish_retries[key]
+                    can_retry_publish = (
+                        self.task_publish_max_retries == -1 or retries < self.task_publish_max_retries
+                    )
+                    if can_retry_publish:
+                        self.log.warning(
+                            "[Try %s of %s] Connection error while creating pod for Task: (%s). "
+                            "Re-queuing for the next sync. Error: %r",
+                            retries + 1,
+                            self.task_publish_max_retries,
+                            key,
+                            e,
+                        )
+                        self.task_queue.put(task)
+                        self.task_publish_retries[key] = retries + 1
+                        break
+                    self.log.error("Pod creation failed with connection error %r. Failing task", e)
+                    self.fail(key, e)
+                    self.task_publish_retries.pop(key, None)
                 except PodMutationHookException as e:
                     key = task.key
                     self.log.error(
@@ -492,8 +545,31 @@ class KubernetesExecutor(BaseExecutor):
         failure_details = results.failure_details
 
         termination_reason: str | None = None
+        is_infra_failure: bool = False
 
         if state == TaskInstanceState.FAILED:
+            ti_state = None
+            try:
+                from airflow.models.taskinstance import TaskInstance
+
+                filter_for_tis = TaskInstance.filter_for_tis([key])
+                if filter_for_tis is not None:
+                    ti_state = session.scalar(select(TaskInstance.state).where(filter_for_tis))
+                ti_state = TaskInstanceState(ti_state) if ti_state else None
+            except Exception:
+                pass
+
+            excluded_reasons = getattr(
+                self.kube_config,
+                "pod_launch_failure_excluded_container_reasons",
+                frozenset({"Error"}),
+            )
+            is_infra_failure = self._is_pre_execution_failure(
+                state=state,
+                ti_state=ti_state,
+                failure_details=failure_details,
+                excluded_container_reasons=excluded_reasons,
+            )
             # Use pre-collected failure details from the watcher to avoid additional API calls
             if failure_details:
                 pod_status = failure_details.get("pod_status")
@@ -532,7 +608,7 @@ class KubernetesExecutor(BaseExecutor):
                     "Task %s failed in pod %s/%s (no details available)", task_key_str, namespace, pod_name
                 )
 
-        if state == ADOPTED:
+        if state == ADOPTED or state == "adopted":
             # When the task pod is adopted by another executor,
             # then remove the task from the current executor running queue.
             try:
@@ -575,7 +651,10 @@ class KubernetesExecutor(BaseExecutor):
                 state = None
             state = TaskInstanceState(state) if state else None
 
-        self.event_buffer[key] = state, termination_reason
+        if is_infra_failure:
+            self._handle_infra_failure(key, termination_reason=termination_reason)
+        else:
+            self.event_buffer[key] = state, termination_reason
 
     def _get_pod_namespace(self, ti: TaskInstance):
         pod_override = (ti.executor_config or {}).get("pod_override")

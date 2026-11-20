@@ -26,10 +26,14 @@ import pathlib
 import re
 from typing import TYPE_CHECKING, cast
 from unittest import mock
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
+from airflow.api_fastapi.execution_api.datamodels import dagrun
+from airflow.models import dagrun
+from airflow.models.taskinstance import TaskInstance
 
 import pendulum
 import pytest
+from tests_common.pytest_plugin import session
 import time_machine
 import uuid6
 from opentelemetry import trace
@@ -48,6 +52,7 @@ from airflow.exceptions import (
     AirflowException,
     AirflowSkipException,
 )
+from uuid import uuid4
 from airflow.models.asset import (
     AssetActive,
     AssetAliasModel,
@@ -65,8 +70,10 @@ from airflow.models.renderedtifields import RenderedTaskInstanceFields
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.taskinstance import (
     TaskInstance,
+    _recalculate_dagrun_queued_at_deadlines,
     TaskInstance as TI,
     TaskInstanceNote,
+    _get_new_task_ids,
     clear_task_instances,
     find_relevant_relatives,
 )
@@ -93,7 +100,7 @@ from airflow.sdk import (
 from airflow.sdk.api.datamodels._generated import AssetEventResponse, AssetResponse
 from airflow.sdk.definitions.callback import AsyncCallback
 from airflow.sdk.definitions.deadline import DeadlineReference
-from airflow.sdk.definitions.param import process_params
+from airflow.sdk.definitions.param import Param, process_params
 from airflow.sdk.definitions.taskgroup import TaskGroup
 from airflow.sdk.execution_time.comms import AssetEventsResult
 from airflow.serialization.definitions.assets import SerializedAsset
@@ -123,6 +130,11 @@ from tests_common.test_utils.taskinstance import (
     run_task_instance,
 )
 from unit.models import DEFAULT_DATE
+from airflow.sdk.definitions.constants import (
+    DAGRUN_QUEUED_TIMING,
+    REFERENCE_TIMING_FIELD,
+    REFERENCE_TYPE_FIELD,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -1792,6 +1804,69 @@ class TestTaskInstance:
         params = process_params(ti.task.dag, ti.task, dag_run.conf, suppress_exception=False)
         assert params["override"] is False
 
+    @conf_vars({("core", "dag_run_conf_overrides_params"): "False"})
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_from_dag_run_conf_when_override_disabled(
+        self, mock_mask_secret, create_task_instance
+    ):
+        ti = create_task_instance()
+        dag_run = ti.dag_run
+        secret = "my-test-secret"
+        dag_run.conf = {"password": secret}
+        ti.task.params = {
+            "password": Param(
+                default="task-default",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(
+            ti.task.dag, ti.task, dag_run.conf, suppress_exception=False
+        )
+
+        mock_mask_secret.assert_any_call(secret)
+        assert params["password"] == "task-default"
+        assert dag_run.conf["password"] == secret
+
+    @conf_vars({("core", "dag_run_conf_overrides_params"): "True"})
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_from_dag_run_conf_when_override_enabled(
+        self, mock_mask_secret, create_task_instance
+    ):
+        ti = create_task_instance()
+        dag_run = ti.dag_run
+        secret = "my-test-secret"
+        dag_run.conf = {"password": secret}
+        ti.task.params = {
+            "password": Param(
+                default="task-default",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(
+            ti.task.dag, ti.task, dag_run.conf, suppress_exception=False
+        )
+
+        mock_mask_secret.assert_any_call(secret)
+        assert params["password"] == secret
+        assert dag_run.conf["password"] == secret
+
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_default(self, mock_mask_secret, create_task_instance):
+        ti = create_task_instance()
+        ti.task.params = {
+            "password": Param(
+                default="default-secret",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(ti.task.dag, ti.task, None, suppress_exception=False)
+
+        mock_mask_secret.assert_any_call("default-secret")
+        assert params["password"] == "default-secret"
+
     def test_set_duration(self):
         task = EmptyOperator(task_id="op", email="test@test.test")
         ti = _create_task_instance(task=task, dag_version_id=mock.MagicMock())
@@ -2400,6 +2475,40 @@ class TestTaskInstance:
         callback_args = listener_callback_on_error.call_args.kwargs
         assert "error" in callback_args
         assert callback_args["error"] == error_message
+
+    def _handle_failure_with_listener_mocks(self, dag_maker, retries):
+        from airflow.listeners.listener import get_listener_manager
+
+        hook = get_listener_manager().pm.hook
+        with (
+            mock.patch.object(hook, "on_task_instance_failed") as failed_cb,
+            mock.patch.object(hook, "on_task_instance_up_for_retry") as retry_cb,
+        ):
+            session = settings.Session()
+            with dag_maker():
+                task = EmptyOperator(task_id="mytask", retries=retries)
+            dr = dag_maker.create_dagrun()
+            ti = dr.get_task_instance(task.task_id)
+            ti.state = State.QUEUED
+            session.merge(ti)
+            session.flush()
+            ti.handle_failure("test failure", test_mode=True)
+        return ti, failed_cb, retry_cb
+
+    def test_handle_failure_calls_up_for_retry_listener_when_retry_eligible(self, dag_maker):
+        ti, failed_cb, retry_cb = self._handle_failure_with_listener_mocks(dag_maker, retries=1)
+
+        assert ti.state == State.UP_FOR_RETRY
+        failed_cb.assert_called_once()
+        retry_cb.assert_called_once()
+        assert retry_cb.call_args.kwargs["error"] == "test failure"
+
+    def test_handle_failure_does_not_call_up_for_retry_listener_on_terminal_failure(self, dag_maker):
+        ti, failed_cb, retry_cb = self._handle_failure_with_listener_mocks(dag_maker, retries=0)
+
+        assert ti.state == State.FAILED
+        failed_cb.assert_called_once()
+        retry_cb.assert_not_called()
 
     def test_handle_failure_updates_queued_task_updates_state(self, dag_maker):
         session = settings.Session()
@@ -4263,3 +4372,141 @@ class TestTaskInstanceStatsTagsTeamName:
             mock.ANY,
             tags=expected_tags,
         )
+
+@mock.patch("airflow.models.taskinstance.select")
+@mock.patch("airflow.models.dagbag.DBDagBag")
+def test_get_new_task_ids_uses_ti_rows(mock_dagbag_cls, mock_select):
+    """Verify _get_new_task_ids compares latest DAG tasks against existing TI rows (#71455)."""
+    mock_session = mock.MagicMock()
+
+    mock_dag_run = mock.MagicMock()
+
+    mock_latest_dag = mock.MagicMock()
+    mock_latest_dag.task_ids = ["task_a", "task_b", "task_c"]
+
+    mock_dagbag = mock_dagbag_cls.return_value
+    mock_dagbag.get_latest_version_of_dag.return_value = mock_latest_dag
+
+    mock_session.scalar.return_value = mock_dag_run
+    mock_session.scalars.return_value.all.return_value = ["task_a"]
+
+    new_task_ids = _get_new_task_ids("test_dag", "test_run", mock_session)
+
+    assert sorted(new_task_ids) == ["task_b", "task_c"]
+
+def test_recalculate_dagrun_queued_at_deadlines_with_custom_reference(dag_maker, session):
+    with dag_maker(dag_id="test_custom_queued_deadline"):
+        EmptyOperator(task_id="task_1")
+
+    dagrun = dag_maker.create_dagrun()
+    serialized_dag_id = session.scalar(
+        select(SerializedDagModel.id).where(SerializedDagModel.dag_id == dagrun.dag_id)
+    )
+    original_queued_at = timezone.utcnow() - datetime.timedelta(hours=2)
+    new_queued_at = original_queued_at + datetime.timedelta(hours=1)
+    dagrun.queued_at = original_queued_at
+    session.flush()
+
+    deadline_configs = [
+        ("MyCustomQueuedReference", DAGRUN_QUEUED_TIMING),
+        ("MyCustomCreatedReference", "DAGRUN_CREATED"),
+    ]
+    deadlines = {}
+    for reference_type, reference_timing in deadline_configs:
+        interval = datetime.timedelta(minutes=30)
+
+        alert = DeadlineAlertModel(
+            serialized_dag_id=serialized_dag_id,
+            reference={
+                REFERENCE_TYPE_FIELD: reference_type,
+                REFERENCE_TIMING_FIELD: reference_timing,
+            },
+            interval=interval.total_seconds(),
+            callback_def={
+                "path": f"{__name__}.empty_callback_for_deadline",
+                "kwargs": {},
+            },
+        )
+        session.add(alert)
+        session.flush()
+
+        deadline = Deadline(
+            dagrun_id=dagrun.id,
+            deadline_alert_id=alert.id,
+            deadline_time=original_queued_at + interval,
+            callback=AsyncCallback(empty_callback_for_deadline),
+            dag_id=dagrun.dag_id,
+        )
+        session.add(deadline)
+        session.flush()
+        deadlines[reference_type] = deadline
+
+    _recalculate_dagrun_queued_at_deadlines(
+        dagrun,
+        new_queued_at,
+        session,
+    )
+    session.flush()
+
+    queued_deadline = deadlines["MyCustomQueuedReference"]
+    created_deadline = deadlines["MyCustomCreatedReference"]
+
+    session.refresh(queued_deadline)
+    session.refresh(created_deadline)
+
+    assert queued_deadline.deadline_time == (
+        new_queued_at + datetime.timedelta(minutes=30)
+    )
+    assert created_deadline.deadline_time == (
+        original_queued_at + datetime.timedelta(minutes=30)
+    )
+
+
+def test_recalculate_dagrun_queued_at_deadlines_legacy_fallback(dag_maker, session):
+    with dag_maker(dag_id="test_legacy_queued_deadline"):
+        EmptyOperator(task_id="task_1")
+
+    dagrun = dag_maker.create_dagrun()
+    serialized_dag_id = session.scalar(
+        select(SerializedDagModel.id).where(SerializedDagModel.dag_id == dagrun.dag_id)
+    )
+    original_queued_at = timezone.utcnow() - datetime.timedelta(hours=2)
+    new_queued_at = original_queued_at + datetime.timedelta(hours=1)
+    dagrun.queued_at = original_queued_at
+    session.flush()
+
+    interval = datetime.timedelta(hours=1)
+    alert = DeadlineAlertModel(
+        serialized_dag_id=serialized_dag_id,
+        reference={
+            REFERENCE_TYPE_FIELD: "DagRunQueuedAtDeadline",
+            # Intentionally omitting REFERENCE_TIMING_FIELD to test legacy fallback
+        },
+        interval=interval.total_seconds(),
+        callback_def={
+            "path": f"{__name__}.empty_callback_for_deadline",
+            "kwargs": {},
+        },
+    )
+    session.add(alert)
+    session.flush()
+
+    deadline = Deadline(
+        dagrun_id=dagrun.id,
+        deadline_alert_id=alert.id,
+        deadline_time=original_queued_at + interval,
+        callback=AsyncCallback(empty_callback_for_deadline),
+        dag_id=dagrun.dag_id,
+    )
+    session.add(deadline)
+    session.flush()
+
+    _recalculate_dagrun_queued_at_deadlines(
+        dagrun,
+        new_queued_at,
+        session,
+    )
+    session.flush()
+    session.refresh(deadline)
+
+    assert deadline.deadline_time == new_queued_at + interval

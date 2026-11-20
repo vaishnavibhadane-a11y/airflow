@@ -32,6 +32,7 @@ from urllib3.exceptions import HTTPError as BaseHTTPError
 from airflow.providers.cncf.kubernetes.exceptions import KubernetesApiError
 from airflow.providers.cncf.kubernetes.utils.pod_manager import (
     AsyncPodManager,
+    PodCommandException,
     PodLogsConsumer,
     PodManager,
     PodPhase,
@@ -1231,6 +1232,51 @@ class TestPodManager:
         "airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.container_is_running",
         return_value=True,
     )
+    def test_extract_xcom_returns_result_when_sidecar_kill_fails(
+        self,
+        mock_container_is_running,
+        mock_exec_xcom_kill,
+        mock_kubernetes_stream 
+    ):
+        xcom_json = """{"a": "true"}"""
+        mock_client = MagicMock()
+        mock_client.peek_stderr.return_value = ""
+        mock_client.read_all.return_value = xcom_json
+        mock_kubernetes_stream.return_value = mock_client
+        mock_exec_xcom_kill.side_effect = PodCommandException("Command failed with stderr: Permission denied")
+        ret = self.pod_manager.extract_xcom(pod=MagicMock())
+        assert ret == xcom_json
+        assert mock_exec_xcom_kill.call_count == 1
+
+    @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.kubernetes_stream")
+    @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.extract_xcom_kill")
+    @mock.patch(
+        "airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.container_is_running",
+        return_value=True,
+    )
+    def test_extract_xcom_reraises_kill_failure_when_not_ignored(
+        self,
+        mock_container_is_running,
+        mock_exec_xcom_kill,
+        mock_kubernetes_stream 
+    ):
+        xcom_json = """{"a": "true"}"""
+        mock_client = MagicMock()
+        mock_client.peek_stderr.return_value = ""
+        mock_client.read_all.return_value = xcom_json
+        mock_kubernetes_stream.return_value = mock_client
+        mock_exec_xcom_kill.side_effect = PodCommandException("Command failed with stderr: Permission denied")
+        with pytest.raises(PodCommandException, match="Permission denied"):
+            self.pod_manager.extract_xcom(pod=MagicMock(), ignore_kill_failure=False)
+        assert mock_exec_xcom_kill.call_count == 1
+
+
+    @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.kubernetes_stream")
+    @mock.patch("airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.extract_xcom_kill")
+    @mock.patch(
+        "airflow.providers.cncf.kubernetes.utils.pod_manager.PodManager.container_is_running",
+        return_value=True,
+    )
     def test_extract_xcom_failure(
         self, mock_container_is_running, mock_exec_xcom_kill, mock_kubernetes_stream
     ):
@@ -1385,6 +1431,24 @@ class TestPodManager:
 
         assert result is succeeded
         assert mock_sleep.call_count == 1
+
+    @mock.patch("time.sleep")
+    def test_await_pod_completion_breaks_on_skip_waiting_for_sidecars(self, mock_sleep, pod_factory):
+        """When skip_waiting_for_sidecars is True, exit as soon as container completes even if pod phase is Running."""
+        running = pod_factory(pod_phase=PodPhase.RUNNING, container_name="base", terminated=True)
+
+        self.pod_manager.read_pod = mock.MagicMock(return_value=running)
+
+        result = self.pod_manager.await_pod_completion(
+            pod=mock.MagicMock(),
+            istio_enabled=False,
+            container_name="base",
+            do_xcom_push=False,
+            skip_waiting_for_sidecars=True,
+        )
+
+        assert result is running
+        assert mock_sleep.call_count == 0
 
     @mock.patch("time.sleep")
     def test_await_pod_completion_breaks_on_early_termination_issue(self, mock_sleep, pod_factory):

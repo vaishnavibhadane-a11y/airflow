@@ -119,11 +119,28 @@ from airflow.exceptions import ParamValidationError
 from airflow.models import DagModel, DagRun
 from airflow.models.asset import AssetEvent
 from airflow.models.dag_version import DagVersion
+from airflow.serialization.serialized_objects import SerializedDAG
 from airflow.utils.state import DagRunState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 dag_run_router = AirflowRouter(tags=["DagRun"], prefix="/dags/{dag_id}/dagRuns")
 dag_run_at_dag_router = AirflowRouter(tags=["DagRun"], prefix="/dags/{dag_id}")
+
+
+def _redact_password_params(dag_run: DagRun, dag: SerializedDAG) -> dict | None:
+    """Redact password-format parameter values from a DagRun configuration."""
+    if dag_run.conf is None:
+        return None
+
+    conf = dag_run.conf.copy()
+    for key in conf:
+        if key not in dag.params:
+            continue
+        schema = dag.params.get_param(key).schema
+        if schema.get("type") == "string" and schema.get("format") == "password":
+            conf[key] = "***"
+
+    return conf
 
 
 @dag_run_router.get(
@@ -135,7 +152,12 @@ dag_run_at_dag_router = AirflowRouter(tags=["DagRun"], prefix="/dags/{dag_id}")
     ),
     dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.RUN))],
 )
-def get_dag_run(dag_id: str, dag_run_id: str, session: SessionDep) -> DAGRunResponse:
+def get_dag_run(
+    dag_id: str,
+    dag_run_id: str,
+    session: SessionDep,
+    dag_bag: DagBagDep,
+) -> DAGRunResponse:
     dag_run = session.scalar(
         select(DagRun).filter_by(dag_id=dag_id, run_id=dag_run_id).options(joinedload(DagRun.dag_model))
     )
@@ -144,7 +166,10 @@ def get_dag_run(dag_id: str, dag_run_id: str, session: SessionDep) -> DAGRunResp
             status.HTTP_404_NOT_FOUND,
             f"The DagRun with dag_id: `{dag_id}` and run_id: `{dag_run_id}` was not found",
         )
-    return dag_run
+
+    dag = get_dag_for_run(dag_bag, dag_run, session=session)
+    response = DAGRunResponse.model_validate(dag_run)
+    return response.model_copy(update={"conf": _redact_password_params(dag_run, dag)})
 
 
 @dag_run_router.delete(
@@ -345,6 +370,7 @@ def clear_dag_run(
         run_on_latest_version=body.run_on_latest_version,
         note=body.note,
         user=user,
+        keep_task_state=body.keep_task_state,
     )
 
 
@@ -448,6 +474,7 @@ def clear_dag_runs(
                 run_on_latest_version=body.run_on_latest_version,
                 note=body.note,
                 user=user,
+                keep_task_state=body.keep_task_state,
             )
         )
     return DAGRunCollectionResponse(
@@ -501,7 +528,14 @@ def get_dag_runs(
     offset: QueryOffset,
     run_after: Annotated[RangeFilter, Depends(datetime_range_filter_factory("run_after", DagRun))],
     logical_date: Annotated[RangeFilter, Depends(datetime_range_filter_factory("logical_date", DagRun))],
-    start_date_range: Annotated[RangeFilter, Depends(datetime_range_filter_factory("start_date", DagRun))],
+    start_date_range: Annotated[
+        RangeFilter,
+        Depends(
+            datetime_range_filter_factory(
+                "start_date", DagRun, null_lower_bound_clause=DagRun.end_date.is_(None)
+            )
+        ),
+    ],
     end_date_range: Annotated[RangeFilter, Depends(datetime_range_filter_factory("end_date", DagRun))],
     duration_range: Annotated[RangeFilter, Depends(float_range_filter_factory("duration", DagRun))],
     update_at_range: Annotated[RangeFilter, Depends(datetime_range_filter_factory("updated_at", DagRun))],
@@ -708,8 +742,28 @@ def get_dag_runs(
         total_entries, total_entries_limit = bounded_total_entries(
             statement=query, filters=filters, session=session
         )
+        response_dag_runs = [
+            DAGRunResponse.model_validate(run, from_attributes=True).model_copy(
+                update={
+                    "conf": _redact_password_params(
+                        run,
+                        (
+                            dag
+                            if dag_id != "~"
+                            else (
+                                run.created_dag_version.serialized_dag.dag
+                                if run.created_dag_version and run.created_dag_version.serialized_dag
+                                else get_dag_for_run(dag_bag, run, session=session)
+                            )
+                        ),
+                    )
+                }
+            )
+            for run in dag_runs
+        ]
+
         return DAGRunCollectionResponse(
-            dag_runs=dag_runs,
+            dag_runs=response_dag_runs,
             total_entries=total_entries,
             total_entries_limit=total_entries_limit,
             next_cursor=(encode_cursor(dag_runs[-1], order_by) if has_next and dag_runs else None),
@@ -729,8 +783,20 @@ def get_dag_runs(
     dag_runs = list(session.scalars(dag_run_select))
     attach_dag_versions_to_runs(dag_runs, session=session)
 
+    response_dag_runs = [
+        DAGRunResponse.model_validate(run, from_attributes=True).model_copy(
+            update={
+                "conf": _redact_password_params(
+                    run,
+                    dag if dag_id != "~" else get_dag_for_run(dag_bag, run, session=session),
+                )
+            }
+        )
+        for run in dag_runs
+    ]
+
     return DAGRunCollectionResponse(
-        dag_runs=dag_runs,
+        dag_runs=response_dag_runs,
         total_entries=total_entries,
     )
 
@@ -890,6 +956,7 @@ def get_list_dag_runs_batch(
     dag_id: Literal["~"],
     body: DAGRunsBatchBody,
     readable_dag_runs_filter: ReadableDagRunsFilterDep,
+    dag_bag: DagBagDep,
     session: SessionDep,
 ) -> DAGRunCollectionResponse:
     """Get a list of Dag Runs."""
@@ -986,7 +1053,22 @@ def get_list_dag_runs_batch(
     dag_runs = list(session.scalars(dag_runs_select))
     attach_dag_versions_to_runs(dag_runs, session=session)
 
+    response_dag_runs = []
+    for run in dag_runs:
+        response = DAGRunResponse.model_validate(run, from_attributes=True)
+
+        if run.conf:
+            dag_version = run.created_dag_version
+            serialized_dag = dag_version.serialized_dag if dag_version else None
+
+            if serialized_dag:
+                response = response.model_copy(update={"conf": _redact_password_params(run, serialized_dag.dag)})
+            else:
+                dag = get_dag_for_run(dag_bag, run, session=session)
+                response = response.model_copy(update={"conf": _redact_password_params(run, dag)})
+
+        response_dag_runs.append(response)
     return DAGRunCollectionResponse(
-        dag_runs=dag_runs,
+        dag_runs=response_dag_runs,
         total_entries=total_entries,
     )

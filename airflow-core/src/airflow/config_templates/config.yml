@@ -1164,6 +1164,14 @@ logging:
       type: string
       example: ~
       default: "warn"
+    structured_task_logs:
+      description: |
+        Whether task execution logs written by the supervisor to local disk and remote storage
+        should be formatted as structured NDJSON (True) or compact plaintext (False).
+      version_added: 3.3.0
+      type: boolean
+      example: ~
+      default: "True"
 metrics:
   description: |
     `StatsD <https://github.com/statsd/statsd>`__ integration settings.
@@ -2917,6 +2925,34 @@ connection_test:
 triggerer:
   description: ~
   options:
+
+    execution_api_retries:
+      description: |
+        The maximum number of retry attempts to the execution API server.
+        Defaults to the value configured in [workers] when not explicitly set.
+      version_added: 3.3.0
+      type: integer
+      example: ~
+      default: ~
+
+    execution_api_retry_wait_min:
+      description: |
+        The minimum amount of time (in seconds) to wait before retrying a failed API request.
+        Defaults to the value configured in [workers] when not explicitly set.
+      version_added: 3.3.0
+      type: float
+      example: ~
+      default: ~
+
+    execution_api_retry_wait_max:
+      description: |
+        The maximum amount of time (in seconds) to wait before retrying a failed API request.
+        Defaults to the value configured in [workers] when not explicitly set.
+      version_added: 3.3.0
+      type: float
+      example: ~
+      default: ~
+
     capacity:
       description: |
         How many triggers a single Triggerer will run at once, by default.
@@ -3093,6 +3129,30 @@ dag_processor:
          - how often to refresh DAGs from those sources
          - how many files to parse concurrently
   options:
+    execution_api_retries:
+      description: |
+        The maximum number of retry attempts to the execution API server.
+        Defaults to the value configured in [workers] when not explicitly set.
+      version_added: 3.3.0
+      type: integer
+      example: ~
+      default: ~
+    execution_api_retry_wait_min:
+      description: |
+        The minimum amount of time (in seconds) to wait before retrying a failed API request.
+        Defaults to the value configured in [workers] when not explicitly set.
+      version_added: 3.3.0
+      type: float
+      example: ~
+      default: ~
+    execution_api_retry_wait_max:
+      description: |
+        The maximum amount of time (in seconds) to wait before retrying a failed API request.
+        Defaults to the value configured in [workers] when not explicitly set.
+        version_added: 3.3.0
+      type: float
+      example: ~
+      default: ~
     dag_bundle_storage_path:
       description: |
         String path to folder where Airflow bundles can store files locally. Not templated.
