@@ -133,7 +133,6 @@ from airflow.utils.sqlalchemy import (
 from airflow.utils.state import CallbackState, DagRunState, State, TaskInstanceState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
-
 if TYPE_CHECKING:
     from types import FrameType
 
@@ -1503,16 +1502,20 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     and ti.next_method is not None
                 )
                 or (
-                # Reschedule-mode sensor: scheduler moved TI to scheduled or queued
-                # for next poke before the executor success from the prior poke was drained.
-                ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
-                and state == TaskInstanceState.SUCCESS
-                and ti.next_method is None
-                and session.query(
-                    session.query(TaskReschedule)
-                    .filter(TaskReschedule.ti_id == ti.id)
-                    .exists()
-                ).scalar()
+                    ti.state == TaskInstanceState.RUNNING
+                    and state == TaskInstanceState.SUCCESS
+                    and ti.next_method is None
+                )
+                or (
+                    # Reschedule-mode sensor: scheduler moved TI to scheduled or queued
+                    # for next poke before the executor success from the prior poke was drained.
+                    ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
+                    and state == TaskInstanceState.SUCCESS
+                    and ti.next_method is None
+                    and session.query(
+                        session.query(TaskReschedule).filter(TaskReschedule.ti_id == ti.id).exists()
+                    ).scalar()
+                )
             )
 
             if ti_queued and not ti_requeued:
