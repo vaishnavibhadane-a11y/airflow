@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import heapq
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ from airflow.providers.amazon.aws.utils import datetime_to_epoch_utc_ms
 from airflow.providers.common.compat.sdk import conf
 from airflow.utils.log.file_task_handler import FileTaskHandler
 from airflow.utils.log.logging_mixin import LoggingMixin
+from airflow.utils.state import State
 
 if TYPE_CHECKING:
     import structlog.typing
@@ -196,17 +198,75 @@ class CloudWatchRemoteLogIO(LoggingMixin):  # noqa: D101
 
         return messages, str_logs
 
+    def get_trigger_stream_names(self, relative_path: str) -> list[str]:
+        """Return Triggerer log stream names associated with a task log stream."""
+        stream_prefix = f"{relative_path.replace(':', '_')}.trigger."
+        stream_names = []
+        next_token = None
+
+        while True:
+            response = self.hook.describe_log_streams(
+                log_group=self.log_group,
+                stream_prefix=stream_prefix,
+                order_by="LogStreamName",
+                count=50,
+                next_token=next_token,
+            )
+
+            if not response:
+                break
+
+            for stream in response.get("logStreams", []):
+                stream_name = stream.get("logStreamName", "")
+
+                if (
+                    stream_name.startswith(stream_prefix)
+                    and stream_name.endswith(".log")
+                    and stream_name[len(stream_prefix) : -4].isdigit()
+                ):
+                    stream_names.append(stream_name)
+
+            next_token = response.get("nextToken")
+            if not next_token:
+                break
+
+        return sorted(
+            stream_names,
+            key=lambda name: int(name[len(stream_prefix) : -4]),
+        )
+
+    def get_log_stream_names(self, relative_path: str, ti: RuntimeTI) -> list[str]:
+        """Return the task log stream and associated Triggerer log streams."""
+        stream_names = [relative_path]
+
+        if ti.state in State.finished:
+            stream_names.extend(self.get_trigger_stream_names(relative_path))
+
+        return stream_names
+
     def stream(self, relative_path: str, ti: RuntimeTI) -> StreamingLogResponse:
         logs: list[RawLogStream] = []
         messages = [
             f"Reading remote log from Cloudwatch log_group: {self.log_group} log_stream: {relative_path}"
         ]
+
         try:
-            gen: RawLogStream = (
-                self._parse_log_event_as_dumped_json(event)
-                for event in self.get_cloudwatch_logs(relative_path, ti)
+            stream_names = self.get_log_stream_names(relative_path, ti)
+        except Exception as e:
+            messages.append(f"Failed to discover Triggerer log streams: {e}")
+            stream_names = [relative_path]
+
+        try:
+            event_streams = [self.get_cloudwatch_logs(stream_name, ti) for stream_name in stream_names]
+
+            merged_events = heapq.merge(
+                *event_streams,
+                key=lambda event: event["timestamp"],
             )
+
+            gen: RawLogStream = (self._parse_log_event_as_dumped_json(event) for event in merged_events)
             logs = [gen]
+
         except Exception as e:
             messages.append(str(e))
 
@@ -352,14 +412,22 @@ class CloudwatchTaskHandler(FileTaskHandler, LoggingMixin):
         self, task_instance, try_number, metadata=None
     ) -> tuple[LogSourceInfo, LogMessages]:
         stream_name = self._render_filename(task_instance, try_number)
-        messages, logs = self.io.read(stream_name, task_instance)
 
         messages = [
             f"Reading remote log from Cloudwatch log_group: {self.io.log_group} log_stream: {stream_name}"
         ]
         try:
-            events = self.io.get_cloudwatch_logs(stream_name, task_instance)
-            logs = ["\n".join(self._event_to_str(event) for event in events)]
+            stream_names = self.io.get_log_stream_names(stream_name, task_instance)
+        except Exception as e:
+            messages.append(f"Failed to discover Triggerer log streams: {e}")
+            stream_names = [stream_name]
+        try:
+            event_streams = [self.io.get_cloudwatch_logs(name, task_instance) for name in stream_names]
+            merged_events = heapq.merge(
+                *event_streams,
+                key=lambda event: event["timestamp"],
+            )
+            logs = ["\n".join(self._event_to_str(event) for event in merged_events)]
         except Exception as e:
             logs = []
             messages.append(str(e))

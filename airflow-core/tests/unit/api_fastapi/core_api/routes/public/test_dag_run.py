@@ -382,6 +382,34 @@ class TestGetDagRun:
         assert body["triggered_by"] == triggered_by.value
         assert body["note"] == dag_run_note
 
+    @pytest.mark.usefixtures("configure_git_connection_for_dag_bundle")
+    def test_get_dag_run_redacts_password_param(self, test_client, dag_maker, session):
+        dag_id = "test_password_param_dag"
+        run_id = "password_param_run"
+        secret = "my-super-secret"
+
+        with dag_maker(
+            dag_id,
+            schedule=None,
+            start_date=START_DATE1,
+            params={"password": Param("default-secret", type="string", format="password")},
+            serialized=True,
+            session=session,
+        ):
+            EmptyOperator(task_id="task")
+
+        dag_run = dag_maker.create_dagrun(
+            run_id=run_id,
+            conf={"password": secret},
+        )
+        session.flush()
+
+        response = test_client.get(f"/dags/{dag_id}/dagRuns/{run_id}")
+
+        assert response.status_code == 200
+        assert response.json()["conf"]["password"] == "***"
+        assert dag_run.conf["password"] == secret
+
     def test_get_dag_run_not_found(self, test_client):
         response = test_client.get(f"/dags/{DAG1_ID}/dagRuns/invalid")
         assert response.status_code == 404
@@ -413,6 +441,34 @@ class TestGetDagRuns:
                 select(DagRun).where(DagRun.dag_id == each["dag_id"], DagRun.run_id == each["dag_run_id"])
             ).one()
             assert each == get_dag_run_dict(run)
+
+    @pytest.mark.usefixtures("configure_git_connection_for_dag_bundle")
+    def test_get_dag_runs_redacts_password_param(self, test_client, dag_maker, session):
+        dag_id = "test_password_param_dag"
+        run_id = "password_param_run"
+        secret = "my-super-secret"
+
+        with dag_maker(
+            dag_id,
+            schedule=None,
+            start_date=START_DATE1,
+            params={"password": Param("default-secret", type="string", format="password")},
+            serialized=True,
+            session=session,
+        ):
+            EmptyOperator(task_id="task")
+
+        dag_run = dag_maker.create_dagrun(
+            run_id=run_id,
+            conf={"password": secret},
+        )
+        session.flush()
+
+        response = test_client.get(f"/dags/{dag_id}/dagRuns")
+
+        assert response.status_code == 200
+        assert response.json()["dag_runs"][0]["conf"]["password"] == "***"
+        assert dag_run.conf["password"] == secret
 
     @pytest.mark.usefixtures("configure_git_connection_for_dag_bundle")
     def test_get_dag_runs_not_found(self, test_client):
@@ -1163,6 +1219,52 @@ class TestGetDagRuns:
         body = response.json()
         assert body["detail"] == expected_detail
 
+    def test_start_date_gte_excludes_terminal_runs_with_null_start_date(self, test_client, session):
+        old_failed_run = DagRun(
+            dag_id=DAG1_ID,
+            run_id="old_failed_null_start",
+            logical_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            run_after=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            start_date=None,
+            run_type=DagRunType.MANUAL,
+            state=DagRunState.FAILED,
+        )
+        old_failed_run.end_date = datetime(2023, 1, 1, 0, 5, tzinfo=timezone.utc)
+
+        old_success_run = DagRun(
+            dag_id=DAG1_ID,
+            run_id="old_success_null_start",
+            logical_date=datetime(2023, 2, 1, tzinfo=timezone.utc),
+            run_after=datetime(2023, 2, 1, tzinfo=timezone.utc),
+            start_date=None,
+            run_type=DagRunType.MANUAL,
+            state=DagRunState.SUCCESS,
+        )
+        old_success_run.end_date = datetime(2023, 2, 1, 0, 5, tzinfo=timezone.utc)
+
+        pending_run = DagRun(
+            dag_id=DAG1_ID,
+            run_id="pending_null_start",
+            logical_date=datetime(2026, 7, 28, tzinfo=timezone.utc),
+            run_after=datetime(2026, 7, 28, tzinfo=timezone.utc),
+            start_date=None,
+            run_type=DagRunType.MANUAL,
+            state=DagRunState.QUEUED,
+        )
+        session.add_all([old_failed_run, old_success_run, pending_run])
+        session.commit()
+
+        cutoff = (START_DATE2 + timedelta(days=1)).isoformat()
+        response = test_client.get(
+            "/dags/~/dagRuns",
+            params={"start_date_gte": cutoff, "order_by": "-logical_date"},
+        )
+        assert response.status_code == 200
+        returned_ids = [run["dag_run_id"] for run in response.json()["dag_runs"]]
+        assert "old_failed_null_start" not in returned_ids
+        assert "old_success_null_start" not in returned_ids
+        assert "pending_null_start" in returned_ids
+
     @pytest.mark.usefixtures("make_dag_with_multiple_versions")
     @pytest.mark.parametrize(
         ("dag_id", "query_params", "expected_dag_run_ids"),
@@ -1207,6 +1309,37 @@ class TestListDagRunsBatch:
             run = session.scalars(select(DagRun).where(DagRun.run_id == each["dag_run_id"])).one()
             expected = get_dag_run_dict(run)
             assert each == expected
+
+    @pytest.mark.usefixtures("configure_git_connection_for_dag_bundle")
+    def test_list_dag_runs_redacts_password_param(self, test_client, dag_maker, session):
+        dag_id = "test_batch_password_param_dag"
+        run_id = "batch_password_param_run"
+        secret = "my-super-secret"
+
+        with dag_maker(
+            dag_id,
+            schedule=None,
+            start_date=START_DATE1,
+            params={"password": Param("default-secret", type="string", format="password")},
+            serialized=True,
+            session=session,
+        ):
+            EmptyOperator(task_id="task")
+
+        dag_run = dag_maker.create_dagrun(
+            run_id=run_id,
+            conf={"password": secret},
+        )
+        session.flush()
+
+        response = test_client.post(
+            "/dags/~/dagRuns/list",
+            json={"dag_ids": [dag_id]},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["dag_runs"][0]["conf"]["password"] == "***"
+        assert dag_run.conf["password"] == secret
 
     def test_should_respond_401(self, unauthenticated_test_client):
         response = unauthenticated_test_client.post("/dags/~/dagRuns/list", json={})

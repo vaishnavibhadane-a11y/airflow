@@ -1331,3 +1331,99 @@ existing_list = one,two,three
             test_conf.load_providers_configuration()
         assert test_conf._use_providers_configuration is True
         assert "configuration_description" not in test_conf.__dict__
+
+    @pytest.mark.parametrize(
+        ("section", "key", "expected_sensitive"),
+        [
+            # Standard backend kwargs
+            ("secrets", "backend_kwarg__secret_id", True),
+            ("workers", "secrets_backend_kwarg__secret_id", True),
+            # Team-scoped backend kwargs
+            ("team_a=secrets", "backend_kwarg__secret_id", True),
+            ("team_a=workers", "secrets_backend_kwarg__secret_id", True),
+            # Negative controls
+            ("secrets", "backend", False),
+            ("workers", "celery_app_name", False),
+            ("team_a=secrets", "backend", False),
+            ("team_a=workers", "celery_app_name", False),
+        ],
+    )
+    def test_is_sensitive_option_backend_kwargs_and_controls(
+        self,
+        section: str,
+        key: str,
+        expected_sensitive: bool,
+    ):
+        """Verify that synthetic secrets-backend kwargs are detected as sensitive
+
+        across both standard and team-scoped sections on an isolated parser instance.
+        """
+        test_conf = AirflowConfigParser()
+        assert test_conf.is_sensitive_option(section, key) is expected_sensitive
+
+    @pytest.mark.parametrize(
+        ("section", "key", "secret_value"),
+        [
+            ("secrets", "backend_kwarg__secret_id", "vault-secret-123"),
+            ("workers", "secrets_backend_kwarg__secret_id", "worker-token-xyz"),
+            ("team_a=secrets", "backend_kwarg__secret_id", "team-secret-456"),
+            ("team_a=workers", "secrets_backend_kwarg__secret_id", "team-token-abc"),
+        ],
+    )
+    def test_as_dict_display_sensitive_backend_kwargs(
+        self,
+        section: str,
+        key: str,
+        secret_value: str,
+    ):
+        """Verify that synthetic secrets-backend kwargs are masked when display_sensitive=False
+
+        and preserve their original value when display_sensitive=True without modifying
+        the underlying configuration.
+        """
+        test_conf = AirflowConfigParser()
+        test_conf.read_dict({section: {key: secret_value}})
+
+        # # Verify masked mode
+        hidden_dict = test_conf.as_dict(display_sensitive=False)
+        assert hidden_dict[section][key] == "< hidden >"
+
+        # Verify revealed mode preserves original value
+        visible_dict = test_conf.as_dict(display_sensitive=True)
+        assert visible_dict[section][key] == secret_value
+
+    @pytest.mark.parametrize(
+        ("section", "key"),
+        [
+            ("secrets", "backend_kwarg__secret_id"),
+            ("workers", "secrets_backend_kwarg__secret_id"),
+            ("team_a=secrets", "backend_kwarg__secret_id"),
+            ("team_a=workers", "secrets_backend_kwarg__secret_id"),
+            ("team_a", "_secrets__backend_kwarg__secret_id"),
+            ("team_a", "_workers__secrets_backend_kwarg__secret_id"),
+        ],
+    )
+    def test_per_key_backend_option_is_sensitive(
+        self,
+        section: str,
+        key: str,
+    ):
+        """Verify sensitivity detection for base and team-scoped options."""
+        test_conf = AirflowConfigParser()
+
+        assert test_conf.is_sensitive_option(section, key)
+
+    @pytest.mark.parametrize(
+        ("section", "key"),
+        [
+            ("team_a", "_secrets__ordinary_option"),
+            ("team_a", "_workers__ordinary_option"),
+            ("team_a=secrets", "ordinary_option"),
+            ("team_a=workers", "ordinary_option"),
+        ],
+    )
+    def test_non_sensitive_team_option_is_not_masked(self, section: str, key: str):
+        """Verify unrelated team-scoped options remain visible."""
+        test_conf = AirflowConfigParser()
+
+        assert not test_conf.is_sensitive_option(section, key)

@@ -110,6 +110,7 @@ class KubernetesPodTrigger(BaseTrigger):
         pod_namespace: str,
         trigger_start_time: datetime.datetime,
         base_container_name: str,
+        pod_uid: str| None = None,
         kubernetes_conn_id: str | None = None,
         connection_extras: dict | None = None,
         poll_interval: float = 2,
@@ -131,6 +132,7 @@ class KubernetesPodTrigger(BaseTrigger):
         super().__init__()
         self.pod_name = pod_name
         self.pod_namespace = pod_namespace
+        self.pod_uid = pod_uid
         self.trigger_start_time = trigger_start_time
         self.base_container_name = base_container_name
         self.kubernetes_conn_id = kubernetes_conn_id
@@ -161,6 +163,7 @@ class KubernetesPodTrigger(BaseTrigger):
             {
                 "pod_name": self.pod_name,
                 "pod_namespace": self.pod_namespace,
+                "pod_uid": self.pod_uid,
                 "base_container_name": self.base_container_name,
                 "kubernetes_conn_id": self.kubernetes_conn_id,
                 "connection_extras": self.connection_extras,
@@ -211,6 +214,44 @@ class KubernetesPodTrigger(BaseTrigger):
             )
             return
         try:
+            # Validate Pod UID to guard against pod replacement
+            if self.pod_uid:
+                pod = await self.hook.get_pod(self.pod_name, self.pod_namespace)
+                if not pod:
+                    self._fired_event = True
+                    yield TriggerEvent(
+                        {
+                            "name": self.pod_name,
+                            "namespace": self.pod_namespace,
+                            "status": "error",
+                            "message": f"Pod {self.pod_namespace}/{self.pod_name} not found.",
+                            **self.trigger_kwargs,
+                        }
+                    )
+                    return
+                actual_uid = getattr(pod.metadata, "uid", None)
+                if actual_uid != self.pod_uid:
+                    self.log.warning(
+                        "Pod UID mismatch: expected %s, found %s for %s/%s.",
+                        self.pod_uid,
+                        actual_uid,
+                        self.pod_namespace,
+                        self.pod_name,
+                    )
+                    self._fired_event = True
+                    yield TriggerEvent(
+                        {
+                            "name": self.pod_name,
+                            "namespace": self.pod_namespace,
+                            "status": "error",
+                            "message": (
+                                f"Pod UID mismatch: expected {self.pod_uid}, "
+                                f"found {actual_uid} for {self.pod_namespace}/{self.pod_name}"
+                            ),
+                            **self.trigger_kwargs,
+                        }
+                    )
+                    return
             if self.init_container_logs:
                 init_event = await self._wait_for_init_containers_completion()
                 if init_event is not None:

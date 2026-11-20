@@ -21,6 +21,7 @@ from unittest import mock
 from unittest.mock import ANY, patch
 
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from airflow.providers.amazon.aws.hooks.logs import AwsLogsHook
@@ -28,6 +29,46 @@ from airflow.providers.amazon.aws.hooks.logs import AwsLogsHook
 
 @mock_aws
 class TestAwsLogsHook:
+    @patch("airflow.providers.amazon.aws.hooks.logs.AwsLogsHook.conn", new_callable=mock.PropertyMock)
+    def test_describe_log_streams(self, mock_conn):
+        mock_conn().describe_log_streams.return_value = {
+            "logStreams": [{"logStreamName": "example-log-stream.trigger.123.log"}]
+        }
+
+        hook = AwsLogsHook(aws_conn_id="aws_default", region_name="us-east-1")
+        response = hook.describe_log_streams(
+            log_group="example-group",
+            stream_prefix="example-log-stream.trigger.",
+            order_by="LogStreamName",
+            count=50,
+        )
+
+        assert response["logStreams"][0]["logStreamName"] == "example-log-stream.trigger.123.log"
+        mock_conn().describe_log_streams.assert_called_once_with(
+            logGroupName="example-group",
+            logStreamNamePrefix="example-log-stream.trigger.",
+            orderBy="LogStreamName",
+            limit=50,
+        )
+
+    @patch("airflow.providers.amazon.aws.hooks.logs.AwsLogsHook.conn", new_callable=mock.PropertyMock)
+    def test_describe_log_streams_resource_not_found(self, mock_conn):
+        mock_conn().describe_log_streams.side_effect = ClientError(
+            {"Error": {"Code": "ResourceNotFoundException", "Message": "Not found"}},
+            "DescribeLogStreams",
+        )
+
+        hook = AwsLogsHook(aws_conn_id="aws_default", region_name="us-east-1")
+
+        response = hook.describe_log_streams(
+            log_group="example-group",
+            stream_prefix="example-log-stream.trigger.",
+            order_by="LogStreamName",
+            count=50,
+        )
+
+        assert response is None
+
     @pytest.mark.parametrize(
         ("get_log_events_response", "num_skip_events", "expected_num_events", "end_time"),
         [

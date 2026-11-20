@@ -444,6 +444,25 @@ class TestDBCleanup:
                 f"Expected {expected_remaining_dag_ids} to remain, but got {remaining_dag_ids}"
             )
 
+    def test_cleanup_task_reschedule_with_dag_id_filtering(self):
+        """
+        Verify issue #72020: db clean on task_reschedule must support dag_ids filtering
+        without referencing the non-existent task_reschedule.dag_id column.
+        """
+        base_date = pendulum.DateTime(2026, 1, 1, tzinfo=pendulum.timezone("UTC"))
+
+        with create_session() as session:
+            clean_before_date = base_date.add(days=10)
+            run_cleanup(
+                clean_before_timestamp=clean_before_date,
+                table_names=["task_reschedule"],
+                dag_ids=["test_dag"],
+                dry_run=False,
+                confirm=False,
+                error_on_cleanup_failure=True,
+                session=session,
+            )
+
     @pytest.mark.parametrize(
         ("skip_archive", "expected_archives"),
         [pytest.param(True, 0, id="skip_archive"), pytest.param(False, 1, id="do_archive")],
