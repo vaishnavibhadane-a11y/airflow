@@ -364,5 +364,5 @@ class HttpEventTrigger(HttpTrigger, BaseEventTrigger):
         response_check = await self._import_from_response_check_path()
         if not inspect.iscoroutinefunction(response_check):
             raise AirflowException("The response_check callable is not asynchronous.")
-        check = await response_check(response)
+        check = await response_check(response, self.asset_state_store)
         return check

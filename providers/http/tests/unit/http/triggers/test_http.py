@@ -306,3 +306,15 @@ class TestHttpEventTrigger:
         assert kwargs["data"] == TEST_DATA
         assert kwargs["json"] is None
         assert kwargs["params"] is None
+
+    @pytest.mark.asyncio
+    async def test_run_response_check_passes_asset_state_store(self, event_trigger):
+        """Test that the response check receives the HTTP response and asset state store."""
+        response = mock.Mock()
+        response_check = mock.AsyncMock(return_value=True)
+        event_trigger._import_from_response_check_path = mock.AsyncMock(return_value=response_check)
+
+        result = await event_trigger._run_response_check(response)
+
+        assert result is True
+        response_check.assert_awaited_once_with(response, event_trigger.asset_state_store)
