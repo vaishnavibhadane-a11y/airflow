@@ -1,0 +1,158 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from airflow.api_fastapi.auth.managers.base_auth_manager import BaseAuthManager, ResourceMethod
+from airflow.configuration import conf
+from airflow.exceptions import AirflowConfigException
+from airflow.providers.microsoft.azure.auth_manager.constants import (
+    CONF_CLIENT_ID_KEY,
+    CONF_CLIENT_SECRET_KEY,
+    CONF_GROUP_ROLE_MAPPING_KEY,
+    CONF_GROUP_TEAM_MAPPING_KEY,
+    CONF_ROLE_PERMISSION_MAPPING_KEY,
+    CONF_SECTION_NAME,
+    CONF_TENANT_ID_KEY,
+)
+from airflow.providers.microsoft.azure.auth_manager.resources import AzureResource
+from airflow.providers.microsoft.azure.auth_manager.user import AzureAuthManagerUser
+
+if TYPE_CHECKING:
+    from airflow.api_fastapi.common.types import MenuItem
+
+_VALID_METHODS = {"GET", "POST", "PUT", "DELETE", "MENU"}
+
+def _load_json_mapping(key:str) -> dict:
+    raw = conf.get(CONF_SECTION_NAME, key, fallback="{}")
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise AirflowConfigException(f"[{CONF_SECTION_NAME}] {key} is not valid JSON: {e}") from e
+    if not isinstance(value,dict):
+        raise AirflowConfigException(f"[{CONF_SECTION_NAME}] {key} must be a JSON object")
+    return value
+
+def _validate_role_permission_mapping(mapping: dict) -> None:
+    valid_resources = {r.value for r in AzureResource}
+    for role, resources in mapping.items():
+        if not isinstance (resources, dict):
+            raise AirflowConfigException(f"role_permission_mapping[{role!r}] must be an object")
+        for resource, methods in resources.items():
+            if resource not in valid_resources:
+                raise AirflowConfigException(
+                    f"role_permission_mapping[{role!r}] has unknown resources {resource!r}"
+                )
+            if not isinstance (methods, list) or not set(methods) <= _VALID_METHODS:
+                raise AirflowConfigException(
+                    f"_role_permission_mapping[{role!r}] must be a list of {sorted(_VALID_METHODS)}"
+                )
+
+
+class AzureAuthManager(BaseAuthManager):
+    """Auth manager that authorizes Airflow users from Microsoft Entra ID roles and groups."""
+
+    def __init__(self):
+        super().__init__()
+
+        self.tenant_id = conf.get(CONF_SECTION_NAME, CONF_TENANT_ID_KEY)
+        self.client_id = conf.get(CONF_SECTION_NAME, CONF_CLIENT_ID_KEY)
+        self.client_secret = conf.get(CONF_SECTION_NAME, CONF_CLIENT_SECRET_KEY)
+        self.group_role_mapping = _load_json_mapping(CONF_GROUP_ROLE_MAPPING_KEY)
+        self.role_permission_mapping = _load_json_mapping(CONF_ROLE_PERMISSION_MAPPING_KEY)
+        self.group_team_mapping = _load_json_mapping(CONF_GROUP_TEAM_MAPPING_KEY)
+        _validate_role_permission_mapping(self.role_permission_mapping)
+
+    def serialize_user(self, user:AzureAuthManagerUser) -> dict[str,Any]:
+        return {
+            "user_id": user.get_id(),
+            "name": user.get_name(),
+            "roles": user.get_roles(),
+            "groups": user.get_groups(),
+        }
+
+    def deserialize_user(self, token:dict[str,Any])-> AzureAuthManagerUser:
+        return AzureAuthManagerUser(
+            user_id=token["user_id"],
+            name=token["name"],
+            roles=token.get("roles",[]),
+            groups=token.get("groups",[]),
+        )
+
+    def get_url_login(self, **kwargs)->str:
+        #to be implemented in Part B (A2-1127, authentication lifecycle)
+        raise NotImplementedError ("Login is implemented in AzureAuthManager Part B")
+
+    def get_url_logout(self):
+        return (f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/logout")
+
+    def _is_authorized(
+            self,
+            *,
+            method: ResourceMethod | str,
+            resource_type: AzureResource,
+            user: AzureAuthManagerUser,
+        ) -> bool:
+        identities = user.get_roles() or user.get_groups()
+        for identity in identities:
+            role = self.group_role_mapping.get(identity)
+            if role is None:
+                continue
+            allowed = self.role_permission_mapping.get(role, {}).get(resource_type.value, [])
+            if method in allowed:
+                return True
+        return False
+
+    def is_authorized_configuration(self, *, method:ResourceMethod, user:AzureAuthManagerUser, details:Any = None)-> bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.CONFIGURATION,user=user)
+
+    def is_authorized_connection(self, *, method: ResourceMethod, user: AzureAuthManagerUser, details:Any=None)-> bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.CONNECTION,user=user)
+
+    def is_authorized_dag(
+            self,
+            *,
+            method:ResourceMethod,
+            user:AzureAuthManagerUser,
+            access_entity:Any = None,
+            details:Any = None,) -> bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.DAG,user=user)
+
+    def is_authorized_asset(self, *, method:ResourceMethod, user:AzureAuthManagerUser, details:Any = None)->bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.ASSET, user=user)
+
+    def is_authorized_asset_alias(self, *, method:ResourceMethod, user:AzureAuthManagerUser, details:Any = None)->bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.ASSET_ALIAS, user=user)
+
+    def is_authorized_pool(self, *, method:ResourceMethod, user:AzureAuthManagerUser, details:Any = None)->bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.POOL, user=user)
+
+    def is_authorized_variable(self, *, method:ResourceMethod, user:AzureAuthManagerUser, details:Any = None)->bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.VARIABLE, user=user)
+
+    def is_authorized_view(self, *, access_view:Any, user:AzureAuthManagerUser, team_name:str | None = None)->bool:
+        return self._is_authorized(method="GET", resource_type=AzureResource.VIEW, user=user)
+
+    def is_authorized_custom_view(self, *, method:ResourceMethod, resource_name:str, user:AzureAuthManagerUser)->bool:
+        return self._is_authorized(method=method, resource_type=AzureResource.CUSTOM, user=user)
+
+    def filter_authorized_menu_items(self, menu_items:list[MenuItem], *, user:AzureAuthManagerUser)-> list[MenuItem]:
+        if self._is_authorized(method="MENU", resource_type=AzureResource.MENU, user=user):
+            return list(menu_items)
+        return []
