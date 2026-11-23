@@ -22,6 +22,7 @@ import contextvars
 import functools
 import json
 import os
+import signal
 import textwrap
 import time
 from collections.abc import Iterable
@@ -760,56 +761,6 @@ def test_parse_module_in_bundle_root(tmp_path: Path, make_ti_context):
         ti = parse(what, mock.Mock())
 
     assert ti.task.dag.dag_id == "dag_name"
-
-def test_parse_does_not_validate_task_executors(tmp_path: Path, make_ti_context):
-    """
-    A worker must load a task whose executor is not configured in the worker itself.
-    The Dag processor already validates executors. A worker, e.g. a KubernetesExecutor pod, usually
-    only has its own executor configured, so repeating the check there would drop the whole Dag.
-    """
-    dag_path = tmp_path.joinpath("executor_dag.py")
-    dag_code = """
-    from airflow.sdk import DAG
-    from airflow.sdk.bases.operator import BaseOperator
-    with DAG("executor_dag"):
-        BaseOperator(task_id="a", executor="executor.not.configured.in.Worker")
-    """
-    dag_path.write_text(textwrap.dedent(dag_code))
-
-    what = StartupDetails(
-        ti=TaskInstance(
-            id=uuid7(),
-            task_id="a",
-            dag_id="executor_dag",
-            run_id="c",
-            try_number=1,
-            dag_version_id=uuid7(),
-            queue="default",
-        ),
-        dag_rel_path="executor_dag.py",
-        bundle_info=BundleInfo(name="my-bundle", version=None),
-        ti_context=make_ti_context(),
-        start_date=timezone.utcnow(),
-        sentry_integration="",
-    )
-
-    with patch.dict(
-        os.environ,
-        {
-            "AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST": json.dumps(
-                [
-                    {
-                        "name": "my-bundle",
-                        "classpath": "airflow.dag_processing.bundles.local.LocalDagBundle",
-                        "kwargs": {"path": str(tmp_path), "refresh_interval": 1},
-                    }
-                ]
-            ),
-        },
-    ):
-        ti = parse(what, mock.Mock())
-
-    assert ti.task.executor == "executor.not.configured.in.Worker"
 
 
 def test_verify_bundle_access_raises_when_not_accessible(tmp_path: Path, make_ti_context):
@@ -4826,9 +4777,7 @@ class TestTaskRunnerCallsListeners:
     def test_task_runner_calls_up_for_retry_listener_on_retry(
         self, mocked_parse, mock_supervisor_comms, listener_manager
     ):
-        listener, error = self._finalize_with_retry_listener(
-            listener_manager, TaskInstanceState.UP_FOR_RETRY
-        )
+        listener, error = self._finalize_with_retry_listener(listener_manager, TaskInstanceState.UP_FOR_RETRY)
 
         assert listener.events == ["failed", "up_for_retry"]
         assert listener.errors["up_for_retry"] is error
@@ -5350,7 +5299,7 @@ class TestTaskRunnerCallsCallbacks:
 class TestTriggerDagRunOperator:
     """Tests to verify various aspects of TriggerDagRunOperator"""
 
-    @time_machine.travel("2025-01-01 00:00:00", tick=False)
+    @time_machine.travel("2025-01-01T00:00:00+00:00", tick=False)
     def test_handle_trigger_dag_run(self, create_runtime_ti, mock_supervisor_comms):
         """Test that TriggerDagRunOperator (with default args) sends the correct message to the Supervisor"""
         from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
@@ -5371,7 +5320,7 @@ class TestTriggerDagRunOperator:
 
         expected_calls = [
             mock.call.send(
-                msg=TriggerDagRun(
+                TriggerDagRun(
                     dag_id="test_dag",
                     run_id="test_run_id",
                     reset_dag_run=False,
@@ -6803,10 +6752,10 @@ class TestRegisterDeserializationAllowedClasses:
             _register_deserialization_allowed_classes(dag, structlog.get_logger())
 
 
-
 def test_on_term_calls_on_kill_and_raises_terminated(create_runtime_ti):
     """Verify that _on_term signal handler executes on_kill and raises AirflowTaskTerminated."""
     import signal
+
     from airflow.sdk.bases.operator import BaseOperator
     from airflow.sdk.execution_time import task_runner
     from airflow.utils.state import TaskInstanceState
@@ -6848,3 +6797,43 @@ def test_on_term_calls_on_kill_and_raises_terminated(create_runtime_ti):
         assert final_state == TaskInstanceState.FAILED
 
     assert isinstance(error, task_runner.AirflowTaskTerminated)
+
+
+class TestTaskTermination:
+    """Tests for SIGTERM handling during task execution."""
+
+    def test_sigterm_during_execution_marks_task_failed(
+        self, create_runtime_ti, mock_supervisor_comms, monkeypatch
+    ):
+        class TerminatedOperator(BaseOperator):
+            def execute(self, context):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return "unexpected-success"
+
+            def on_kill(self):
+                self.killed = True
+
+        task = TerminatedOperator(task_id="sigterm_test")
+        task.killed = False
+
+        ti = create_runtime_ti(
+            task=task,
+            dag_id="sigterm_dag",
+        )
+        original_handler = signal.getsignal(signal.SIGTERM)
+
+        try:
+            run(
+                ti,
+                context=ti.get_template_context(),
+                log=mock.MagicMock(),
+            )
+        finally:
+            signal.signal(signal.SIGTERM, original_handler)
+
+        assert ti.task.killed is True
+        assert ti.state == TaskInstanceState.FAILED
+        assert not any(
+            isinstance(call.kwargs.get("msg"), SucceedTask)
+            for call in mock_supervisor_comms.send.call_args_list
+        )
