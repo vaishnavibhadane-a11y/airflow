@@ -117,9 +117,18 @@ def encode_expand_input(var: ExpandInput) -> dict[str, Any]:
     return {"type": var.EXPAND_INPUT_TYPE, "value": BaseSerialization.serialize(var.value)}
 
 
+_RELATIVEDELTA_ABSOLUTE_FIELDS = frozenset(
+    {"year", "month", "day", "hour", "minute", "second", "microsecond"}
+)
+
+
 def encode_relativedelta(var: relativedelta) -> dict[str, Any]:
     """Encode a relativedelta object."""
-    encoded = {k: v for k, v in var.__dict__.items() if not k.startswith("_") and v}
+    encoded = {
+        key: value
+        for key, value in var.__dict__.items()
+        if not key.startswith("_") and (value is not None if key in _RELATIVEDELTA_ABSOLUTE_FIELDS else value)
+    }
     if var.weekday and var.weekday.n:
         # Every n'th Friday for example
         encoded["weekday"] = [var.weekday.weekday, var.weekday.n]

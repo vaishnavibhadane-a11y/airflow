@@ -544,6 +544,13 @@ class KubernetesExecutor(BaseExecutor):
         namespace = results.namespace
         failure_details = results.failure_details
 
+        if key not in self.running:
+            self.log.debug(
+                "TaskInstanceKey %s is not in running list. Skipping redundant state change and pod deletion.",
+                key,
+            )
+            return
+
         termination_reason: str | None = None
         is_infra_failure: bool = False
 

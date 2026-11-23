@@ -20,6 +20,7 @@ import { Box } from "@chakra-ui/react";
 import { useParams, useSearchParams } from "react-router-dom";
 
 import { useAssetServiceGetAssetEvents } from "openapi/queries";
+import type { AssetEventType } from "openapi/requests/types.gen";
 import { AssetEvents as AssetEventsTable } from "src/components/Assets/AssetEvents";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { SearchParamsKeys } from "src/constants/searchParams";
@@ -33,12 +34,14 @@ export const AssetEvents = () => {
   const [sort] = sorting;
   const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : ["-timestamp"];
 
-  const { DAG_ID, END_DATE, START_DATE, TASK_ID } = SearchParamsKeys;
+  const { ASSET_EVENT_TYPE, DAG_ID, END_DATE, START_DATE, TASK_ID } = SearchParamsKeys;
   const [searchParams] = useSearchParams();
+  const eventType = searchParams.getAll(ASSET_EVENT_TYPE).filter((value) => value !== "");
 
   const { data, isLoading } = useAssetServiceGetAssetEvents(
     {
       assetId,
+      eventType: eventType.length > 0 ? (eventType as Array<AssetEventType>) : undefined,
       limit: pagination.pageSize,
       offset: pagination.pageIndex * pagination.pageSize,
       orderBy,

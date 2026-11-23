@@ -952,3 +952,11 @@ config:
         type: string
         example: ~
         default: "airflow-logs"
+      remote_wasb_log_write_mode:
+        description: |
+          Write mode for WASB remote task logs. Options are ``block_blob`` (default, rewrites the full log)
+          or ``append_blob`` (appends only new segments using Azure Append Blobs).
+        version_added: ~
+        type: string
+        example: "append_blob"
+        default: "block_blob"
