@@ -16,6 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 from __future__ import annotations
+import enum
 
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -796,6 +797,17 @@ association_table = Table(
     Index("idx_dagrun_asset_events_event_id", "event_id"),
 )
 
+class AssetEventType(str, enum.Enum):
+    """How an asset event was created."""
+    SCHEDULER = "scheduler"
+    """Emitted by a task outlet, regardless of how the DAG Run was started."""
+    MANUAL = "manual" 
+    """Created by a user through the REST API or the UI."""
+    ASSET_WATCHER = "asset_watcher"
+    """Emitted by an AssetWatcher trigger."""
+
+    def __str__(self) -> str:
+        return self.value
 
 class AssetEvent(Base):
     """
@@ -871,6 +883,23 @@ class AssetEvent(Base):
         lazy="select",
         uselist=False,
     )
+
+    @property
+    def event_type(self) -> AssetEventType | None:
+        """
+        How the event was created, derived from the fields Airflow already records.
+
+        Task-produced events carry a source Dag. Events created through the REST API or a trigger carry no source Dag, and are told apart by the flags 
+        Airflow adds to their ``extra``.
+        """
+        if self.source_dag_id is not None:
+            return AssetEventType.SCHEDULER
+        extra = self.extra or {}
+        if extra.get("from_rest_api") is True:
+            return AssetEventType.MANUAL
+        if extra.get("from_trigger") is True:
+            return AssetEventType.ASSET_WATCHER
+        return None
 
     @property
     def name(self) -> str:

@@ -38,6 +38,7 @@ from airflow.api_fastapi.core_api.base import BaseModel, StrictBaseModel
 from airflow.api_fastapi.core_api.datamodels.dag_run import TriggerDAGRunPostBody
 from airflow.models.base import ID_LEN
 from airflow.utils.types import DagRunType
+from airflow.models.asset import AssetEventType
 
 if TYPE_CHECKING:
     from airflow.serialization.definitions.dag import SerializedDAG
@@ -166,6 +167,7 @@ class AssetEventResponse(BaseModel):
     created_dagruns: list[DagRunAssetReference]
     timestamp: datetime
     partition_key: str | None = None
+    event_type: AssetEventType | None = None
 
     @field_validator("extra", mode="after")
     @classmethod

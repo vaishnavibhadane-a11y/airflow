@@ -36,6 +36,7 @@ from airflow.models.asset import (
     AssetAliasModel,
     AssetDagRunQueue,
     AssetEvent,
+    AssetEventType,
     AssetModel,
     AssetPartitionDagRun,
     DagScheduleAssetAliasReference,
@@ -563,6 +564,44 @@ class TestAssetManager:
         assert apdr.rollup_fingerprint == expected_fp, (
             "APDR rollup_fingerprint must match compute_rollup_fingerprint(timetable)"
         )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            pytest.param(
+                {"extra": {"from_rest_api": True}, "source_is_api": True, "api_user_teams": set()},
+                AssetEventType.MANUAL,
+                id="manual",
+            ),
+            pytest.param(
+                {"extra": {"from_trigger": True, "payload": "x"}},
+                AssetEventType.ASSET_WATCHER,
+                id="watcher",
+            ),
+            pytest.param({}, None, id="unspecified"),
+        ],
+    )
+    def test_register_asset_change_event_type_is_derived(self, session, kwargs, expected):
+        asset = Asset(uri="test://asset1", name="test_asset_uri", group="asset")
+        session.add(AssetModel(uri="test://asset1/", name="test_asset_uri", group="asset"))
+        session.flush()
+
+        event = AssetManager().register_asset_change(asset=asset, session=session, **kwargs)
+
+        assert event is not None
+        assert event.event_type == expected
+
+    def test_register_asset_change_from_task_is_scheduler_event(self, session, dag_maker):
+        asset = Asset(uri="test://asset1", name="test_asset_uri", group="asset")
+        with dag_maker(dag_id="producer", session=session):
+            EmptyOperator(task_id="produce", outlets=[asset])
+        [ti] = dag_maker.create_dagrun(session=session).get_task_instances(session=session)
+
+        event = AssetManager().register_asset_change(task_instance=ti, asset=asset, session=session)
+
+        assert event is not None
+        assert event.event_type == AssetEventType.SCHEDULER
+        assert event.source_dag_id == "producer"
 
     @pytest.mark.usefixtures("testing_dag_bundle")
     def test_register_asset_change_queues_stale_dag(self, session, mock_task_instance):

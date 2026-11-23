@@ -145,6 +145,39 @@ class AwsLogsHook(AwsBaseHook):
 
             continuation_token.value = response["nextForwardToken"]
 
+    def describe_log_streams(
+        self,
+        log_group: str,
+        stream_prefix: str,
+        order_by: str,
+        count: int,
+        next_token: str | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Get the list of log streams for the specified log group.
+
+        :param log_group: The name of the log group.
+        :param stream_prefix: The prefix to match.
+        :param order_by: The ordering of the returned log streams.
+        :param count: The maximum number of items returned.
+        :param next_token: The token for retrieving the next page of results.
+        """
+        try:
+            kwargs = {
+                "logGroupName": log_group,
+                "logStreamNamePrefix": stream_prefix,
+                "orderBy": order_by,
+                "limit": count,
+            }
+            if next_token:
+                kwargs["nextToken"] = next_token
+
+            return self.conn.describe_log_streams(**kwargs)
+        except ClientError as error:
+            if error.response["Error"]["Code"] == "ResourceNotFoundException":
+                return None
+            raise
+
     async def describe_log_streams_async(
         self, log_group: str, stream_prefix: str, order_by: str, count: int
     ) -> dict[str, Any] | None:
@@ -157,7 +190,7 @@ class AwsLogsHook(AwsBaseHook):
         :param log_group: The name of the log group.
         :param stream_prefix: The prefix to match.
         :param order_by: If the value is LogStreamName , the results are ordered by log stream name.
-         If the value is LastEventTime , the results are ordered by the event time. The default value is LogStreamName.
+        If the value is LastEventTime , the results are ordered by the event time. The default value is LogStreamName.
         :param count: The maximum number of items returned
         """
         async with await self.get_async_conn() as client:

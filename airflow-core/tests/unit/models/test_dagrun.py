@@ -1097,7 +1097,11 @@ class TestDagRun:
         session.commit()
 
         runs = func(session).all()
-        assert runs == []
+        if state == DagRunState.RUNNING:
+            # In-flight DagRuns must continue to be examined even when the DAG is paused (#71381)
+            assert runs == [dr]
+        else:
+            assert runs == []
 
     @pytest.mark.parametrize(
         ("is_paused", "is_completed", "expected_to_run"),

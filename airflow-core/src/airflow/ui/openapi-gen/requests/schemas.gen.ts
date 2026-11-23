@@ -307,12 +307,29 @@ export const $AssetEventResponse = {
                 }
             ],
             title: 'Partition Key'
+        },
+        event_type: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/AssetEventType'
+                },
+                {
+                    type: 'null'
+                }
+            ]
         }
     },
     type: 'object',
     required: ['id', 'asset_id', 'source_map_index', 'created_dagruns', 'timestamp'],
     title: 'AssetEventResponse',
     description: 'Asset event serializer for responses.'
+} as const;
+
+export const $AssetEventType = {
+    type: 'string',
+    enum: ['scheduler', 'manual', 'asset_watcher'],
+    title: 'AssetEventType',
+    description: 'How an asset event was created.'
 } as const;
 
 export const $AssetResponse = {
@@ -1202,6 +1219,12 @@ export const $BulkDAGRunClearBody = {
             ],
             title: 'Run On Latest Version',
             description: '(Experimental) Run on the latest bundle version of the Dag after clearing. If not specified, falls back to the DAG-level ``rerun_with_latest_version`` parameter, then the ``[core] rerun_with_latest_version`` config option, and finally ``False``.'
+        },
+        keep_task_state: {
+            type: 'boolean',
+            title: 'Keep Task State',
+            description: 'Whether to preserve task state store entries when clearing tasks.',
+            default: false
         },
         note: {
             anyOf: [
@@ -3301,6 +3324,12 @@ export const $DAGRunClearBody = {
             ],
             title: 'Run On Latest Version',
             description: '(Experimental) Run on the latest bundle version of the Dag after clearing. If not specified, falls back to the DAG-level ``rerun_with_latest_version`` parameter, then the ``[core] rerun_with_latest_version`` config option, and finally ``False``.'
+        },
+        keep_task_state: {
+            type: 'boolean',
+            title: 'Keep Task State',
+            description: 'Whether to preserve task state store entries when clearing tasks.',
+            default: false
         },
         note: {
             anyOf: [

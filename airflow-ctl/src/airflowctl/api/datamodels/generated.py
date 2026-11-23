@@ -61,6 +61,16 @@ class AssetEventAccessControl(BaseModel):
     allow_global: Annotated[bool | None, Field(title="Allow Global")] = True
 
 
+class AssetEventType(str, Enum):
+    """
+    How an asset event was created.
+    """
+
+    SCHEDULER = "scheduler"
+    MANUAL = "manual"
+    ASSET_WATCHER = "asset_watcher"
+
+
 class AssetStateStoreWriterKind(str, Enum):
     """
     Identifies what kind of writer last updated an asset state store entry.
@@ -451,6 +461,13 @@ class DAGRunClearBody(BaseModel):
             title="Run On Latest Version",
         ),
     ] = None
+    keep_task_state: Annotated[
+        bool | None,
+        Field(
+            description="Whether to preserve task state store entries when clearing tasks.",
+            title="Keep Task State",
+        ),
+    ] = False
     note: Annotated[Note | None, Field(title="Note")] = None
 
 
@@ -1312,6 +1329,7 @@ class AssetEventResponse(BaseModel):
     created_dagruns: Annotated[list[DagRunAssetReference], Field(title="Created Dagruns")]
     timestamp: Annotated[datetime, Field(title="Timestamp")]
     partition_key: Annotated[str | None, Field(title="Partition Key")] = None
+    event_type: AssetEventType | None = None
 
 
 class AssetResponse(BaseModel):
@@ -1509,6 +1527,13 @@ class BulkDAGRunClearBody(BaseModel):
             title="Run On Latest Version",
         ),
     ] = None
+    keep_task_state: Annotated[
+        bool | None,
+        Field(
+            description="Whether to preserve task state store entries when clearing tasks.",
+            title="Keep Task State",
+        ),
+    ] = False
     note: Annotated[Note | None, Field(title="Note")] = None
     dag_runs: Annotated[list[BulkDAGRunBody] | None, Field(title="Dag Runs")] = None
 

@@ -466,15 +466,28 @@ class PodManager(LoggingMixin):
         return resp
 
     @generic_api_retry
-    def delete_pod(self, pod: V1Pod) -> None:
-        """Delete POD."""
+    def delete_pod(
+        self,
+        pod: V1Pod,
+        options: client.V1DeleteOptions | None = None,
+    ) -> None:
+        """
+        Delete POD.
+
+        :param pod: The pod object to delete.
+        :param options: Optional V1DeleteOptions (e.g. preconditions for UID matching).
+        """
+        body = options if options is not None else client.V1DeleteOptions()
         try:
             self._client.delete_namespaced_pod(
-                pod.metadata.name, pod.metadata.namespace, body=client.V1DeleteOptions()
+                name=pod.metadata.name,
+                namespace=pod.metadata.namespace,
+                body=body,
             )
         except ApiException as e:
-            # If the pod is already deleted
-            if str(e.status) != "404":
+            # 404: This means Pod is already deleted
+            # 409: It means , Precondition failed (e.g. UID mismatch / replacement pod)
+            if str(e.status) not in ("404", "409"):
                 raise
 
     @generic_api_retry
@@ -1317,3 +1330,4 @@ class AsyncPodManager(LoggingMixin):
                     level = _parse_log_level(message_to_log)
                     self.log.log(level, "[%s] %s", container_name, message_to_log)
         return now  # Return the current time as the last log time to ensure logs from the current second are read in the next fetch.
+    
