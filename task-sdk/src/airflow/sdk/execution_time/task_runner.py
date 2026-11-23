@@ -1553,7 +1553,7 @@ def _run_task_and_map_outcome(
                 ti.task.on_kill()
             except Exception as e:
                 log.error("Error executing on_kill() for task %s: %s", ti.task_id, e)
-        raise AirflowTaskTerminated("Task process received SIGTERM")
+                raise AirflowTaskTerminated("Task process received SIGTERM")
 
     signal.signal(signal.SIGTERM, _on_term)
 

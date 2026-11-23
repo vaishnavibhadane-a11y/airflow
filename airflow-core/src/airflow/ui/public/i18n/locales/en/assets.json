@@ -46,6 +46,14 @@
   },
   "events": "Events",
   "extra": "Extra",
+  "filters": {
+    "eventType": {
+      "assetWatcher": "Asset Watcher",
+      "label": "Event Type",
+      "manual": "Manual",
+      "scheduler": "Scheduler"
+    }
+  },
   "group": "Group",
   "lastAssetEvent": "Last Asset Event",
   "name": "Name",
