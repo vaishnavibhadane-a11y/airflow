@@ -260,6 +260,7 @@ def _ensure_default_role_policies(client: KeycloakAdmin, client_uuid: str, *, _d
 def _attach_default_role_permissions(
     client: KeycloakAdmin, client_uuid: str, *, _dry_run: bool = False
 ) -> None:
+    all_resource_names = list(TEAM_SCOPED_RESOURCE_NAMES) + list(GLOBAL_SCOPED_RESOURCE_NAMES)
     for role_name in TEAM_ROLE_NAMES:
         _attach_policy_to_scope_permission(
             client,
@@ -267,7 +268,7 @@ def _attach_default_role_permissions(
             permission_name="ReadOnly",
             policy_name=_role_policy_name(role_name),
             scope_names=["GET", "MENU", "LIST"],
-            resource_names=[],
+            resource_names=all_resource_names,
             decision_strategy="AFFIRMATIVE",
             _dry_run=_dry_run,
         )
@@ -300,7 +301,8 @@ def _attach_default_role_permissions(
             permission_name="Admin",
             policy_name=_role_policy_name(role_name),
             scope_names=_get_extended_resource_methods() + ["LIST"],
-            resource_names=[],
+            resource_names=all_resource_names,
+            decision_strategy="AFFIRMATIVE",
             _dry_run=_dry_run,
         )
 
@@ -426,6 +428,7 @@ def _get_permissions_to_create(
                 "name": "ReadOnly",
                 "type": "scope-based",
                 "scope_names": ["GET", "MENU", "LIST"],
+                "resources": list(TEAM_SCOPED_RESOURCE_NAMES) + list(GLOBAL_SCOPED_RESOURCE_NAMES),
             },
             {
                 "name": "Admin",
@@ -463,10 +466,7 @@ def _get_permissions_to_create(
                         "name": f"ReadOnly-{team}",
                         "type": "scope-based",
                         "scope_names": ["GET", "LIST"],
-                        "resources": [
-                            f"{KeycloakResource.DAG.value}:{team}",
-                            f"{KeycloakResource.TEAM.value}:{team}",
-                        ],
+                        "resources": [f"{resource}:{team}" for resource in TEAM_SCOPED_RESOURCE_NAMES],
                     },
                     {
                         "name": f"User-{team}",
@@ -480,6 +480,7 @@ def _get_permissions_to_create(
                         "type": "resource-based",
                         "resources": [
                             f"{KeycloakResource.CONNECTION.value}:{team}",
+                            f"{KeycloakResource.DAG.value}:{team}",
                             f"{KeycloakResource.POOL.value}:{team}",
                             f"{KeycloakResource.VARIABLE.value}:{team}",
                         ],
@@ -494,7 +495,9 @@ def _get_permissions_to_create(
                     "scope_names": _get_extended_resource_methods() + ["LIST"],
                     "resources": [
                         f"{resource}:{team}" for team in teams for resource in TEAM_SCOPED_RESOURCE_NAMES
-                    ],
+                    ]
+                    + list(TEAM_SCOPED_RESOURCE_NAMES)
+                    + list(GLOBAL_SCOPED_RESOURCE_NAMES),
                 }
             )
         perm_configs.append(
@@ -551,6 +554,7 @@ def _get_permissions_to_create(
         result.append(perm)
 
     return result
+
 
 
 def _preview_permissions(client: KeycloakAdmin, client_uuid: str, teams: list[str]):
