@@ -1519,5 +1519,58 @@ class TestDagBagIncludeExamples:
             for w in false_recorded
             if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
         ]
-        assert len(false_warnings) == 1
+        assert false_warnings == []
         assert bag_false.dags == {}
+
+    def test_dagbag_positional_args_preserve_safe_mode(self, tmp_path):
+        """Positional 2nd argument still sets `safe_mode` (3.3.0 compatibility), not `include_examples`."""
+        # Create a file without 'DAG' or 'airflow' tokens; safe_mode=False will still parse it,
+        # whereas safe_mode=True would skip it.
+        dynamic_dag_file = tmp_path / "dynamic_dag.py"
+        dynamic_dag_file.write_text(
+            "from airflow.sdk import DAG\n"
+            "def make():\n"
+            "    return DAG(dag_id='positional_safe_mode_dag')\n"
+            "d = make()\n"
+        )
+        # Replace tokens so safe_mode heuristic skips it unless safe_mode=False
+        dynamic_dag_file.write_text(
+            "import importlib\n"
+            "mod = importlib.import_module('airflow.sdk')\n"
+            "d = getattr(mod, 'D' + 'AG')(dag_id='positional_safe_mode_dag')\n"
+        )
+
+        # 2nd positional arg = False -> must set safe_mode=False, NOT include_examples=False
+        dagbag = DagBag(str(tmp_path), False)
+        assert "positional_safe_mode_dag" in dagbag.dags
+        assert dagbag._include_examples is False
+
+        # Passing include_examples positionally must fail with TypeError (keyword-only)
+        with pytest.raises(TypeError):
+            DagBag(str(tmp_path), False, True, True, None, None, None, True, False)
+
+    def test_bundle_dagbag_positional_and_keyword_args(self, tmp_path):
+        """BundleDagBag handles positional *args with keyword include_examples without duplicate TypeError."""
+        with pytest.warns(UserWarning, match="include_examples"):
+            bag = BundleDagBag(
+                str(tmp_path),  # positional dag_folder
+                False,  # positional safe_mode
+                bundle_path=tmp_path,
+                bundle_name="test_bundle",
+                include_examples=True,
+            )
+        assert bag.dags == {}
+
+        # Passing too many positional args (attempting positional include_examples) raises TypeError cleanly
+        with pytest.raises(TypeError):
+            BundleDagBag(
+                str(tmp_path),
+                False,
+                True,
+                True,
+                None,
+                None,
+                True,
+                False,
+                bundle_path=tmp_path,
+            )

@@ -198,7 +198,6 @@ class DagBag(LoggingMixin):
     def __init__(
         self,
         dag_folder: str | Path | None = None,  # todo AIP-66: rename this to path
-        include_examples: bool | ArgNotSet = NOTSET,
         safe_mode: bool | ArgNotSet = NOTSET,
         load_op_links: bool = True,
         collect_dags: bool = True,
@@ -206,6 +205,8 @@ class DagBag(LoggingMixin):
         bundle_path: Path | None = None,
         bundle_name: str | None = None,
         validate_executors: bool = True,   # added flag 
+        *,
+        include_examples: bool | ArgNotSet = NOTSET,
     ):
         super().__init__()
         self.bundle_path = bundle_path
@@ -580,7 +581,7 @@ class BundleDagBag(DagBag):
     Same parameters as DagBag, but bundle_path is required and examples are not loaded.
     """
 
-    def __init__(self, *args, bundle_path: Path | None = None, **kwargs):
+    def __init__(self, *args, bundle_path: Path | None = None, include_examples: bool | ArgNotSet = NOTSET, **kwargs):
         if not bundle_path:
             raise ValueError("bundle_path is required for BundleDagBag")
 
@@ -588,19 +589,15 @@ class BundleDagBag(DagBag):
             sys.path.append(str(bundle_path))
         # Warn if user explicitly set include_examples=True, since bundles never contain examples
         # (example DAGs are loaded via their own dedicated bundle, see DagBundlesManager).
-        if kwargs.get("include_examples") is True:
+        if include_examples is True:
             warnings.warn(
                 "include_examples=True is ignored for BundleDagBag. "
                 "Bundles do not contain example DAGs, so include_examples is always False.",
                 UserWarning,
                 stacklevel=2,
                 )
-            kwargs["include_examples"] = NOTSET
-        else:
-            kwargs.setdefault("include_examples", NOTSET)
         kwargs["bundle_path"] = bundle_path
-        # kwargs["include_examples"] = False
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, include_examples=NOTSET, **kwargs)
 
 
 @provide_session
