@@ -1025,7 +1025,6 @@ def parse(what: StartupDetails, log: Logger) -> RuntimeTaskInstance:
         load_op_links=False,
         bundle_path=bundle_instance.path,
         bundle_name=bundle_info.name,
-        validate_executors=False,    # flag added
     )
     dag_file_parse_ms = int((time.monotonic() - dag_file_parse_start) * 1000)
     if TYPE_CHECKING:
@@ -1541,19 +1540,24 @@ def _run_task_and_map_outcome(
         assert isinstance(ti.task, BaseOperator)
 
     parent_pid = os.getpid()
+    in_task_body = False
+    terminating = False
 
     def _on_term(signum, frame):
-        pid = os.getpid()
-        if pid != parent_pid:
-            return
+        nonlocal terminating
 
-        if hasattr(ti.task, "on_kill"):
-            try:
-                log.info("Executing on_kill() for task %s on termination signal", ti.task_id)
-                ti.task.on_kill()
-            except Exception as e:
-                log.error("Error executing on_kill() for task %s: %s", ti.task_id, e)
-                raise AirflowTaskTerminated("Task process received SIGTERM")
+        if os.getpid() != parent_pid:
+            return
+        if terminating:
+            return
+        terminating = True
+        try:
+            ti.task.on_kill()
+        except Exception:
+            log.exception("Operator on_kill() failed during SIGTERM")
+        finally:
+            if in_task_body:
+                raise AirflowTaskTerminated(f"Task received SIGTERM signal {signum}")
 
     signal.signal(signal.SIGTERM, _on_term)
 
@@ -1583,7 +1587,11 @@ def _run_task_and_map_outcome(
                 return state, msg, error
 
             try:
-                result = _execute_task(context=context, ti=ti, log=log)
+                in_task_body = True
+                try:
+                    result = _execute_task(context=context, ti=ti, log=log)
+                finally:
+                    in_task_body = False
                 log.info("::group::Post Execute")
             except Exception:
                 import jinja2
