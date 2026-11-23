@@ -17,13 +17,10 @@
  * under the License.
  */
 import { Box } from "@chakra-ui/react";
-import { useQuery } from "@tanstack/react-query";
-import axios from "axios";
 import { useParams, useSearchParams } from "react-router-dom";
 
-import type { AssetEventCollectionResponse } from "openapi/requests/types.gen";
-
-import { basePath } from "src/basePath";
+import { useAssetServiceGetAssetEvents } from "openapi/queries";
+import type { AssetEventType } from "openapi/requests/types.gen";
 import { AssetEvents as AssetEventsTable } from "src/components/Assets/AssetEvents";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { SearchParamsKeys } from "src/constants/searchParams";
@@ -41,31 +38,21 @@ export const AssetEvents = () => {
   const [searchParams] = useSearchParams();
   const eventType = searchParams.getAll(ASSET_EVENT_TYPE).filter((value) => value !== "");
 
-  const params = {
-    asset_id: assetId,
-    event_type: eventType.length > 0 ? eventType : undefined,
-    limit: pagination.pageSize,
-    offset: pagination.pageIndex * pagination.pageSize,
-    order_by: orderBy,
-    source_dag_id: searchParams.get(DAG_ID) ?? undefined,
-    source_task_id: searchParams.get(TASK_ID) ?? undefined,
-    timestamp_gte: searchParams.get(START_DATE) ?? undefined,
-    timestamp_lte: searchParams.get(END_DATE) ?? undefined,
-  };
-
-  const { data, isLoading } = useQuery({
-    enabled: Boolean(assetId),
-    queryFn: async () => {
-      const response = await axios.get<AssetEventCollectionResponse>(`${basePath}/api/v2/assets/events`, {
-        params,
-        // Send lists as repeated keys (?event_type=a&event_type=b), which is what the API expects.
-        paramsSerializer: { indexes: null },
-      });
-
-      return response.data;
+  const { data, isLoading } = useAssetServiceGetAssetEvents(
+    {
+      assetId,
+      eventType: eventType.length > 0 ? (eventType as Array<AssetEventType>) : undefined,
+      limit: pagination.pageSize,
+      offset: pagination.pageIndex * pagination.pageSize,
+      orderBy,
+      sourceDagId: searchParams.get(DAG_ID) ?? undefined,
+      sourceTaskId: searchParams.get(TASK_ID) ?? undefined,
+      timestampGte: searchParams.get(START_DATE) ?? undefined,
+      timestampLte: searchParams.get(END_DATE) ?? undefined,
     },
-    queryKey: ["AssetServiceGetAssetEvents", params],
-  });
+    undefined,
+    { enabled: Boolean(assetId) },
+  );
 
   const setOrderBy = (value: string) => {
     setTableURLState({

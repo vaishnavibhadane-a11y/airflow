@@ -81,7 +81,13 @@ export type AssetEventResponse = {
     created_dagruns: Array<DagRunAssetReference>;
     timestamp: string;
     partition_key?: string | null;
+    event_type?: AssetEventType | null;
 };
+
+/**
+ * How an asset event was created.
+ */
+export type AssetEventType = 'scheduler' | 'manual' | 'asset_watcher';
 
 /**
  * Asset serializer for responses.
@@ -369,6 +375,10 @@ export type BulkDAGRunClearBody = {
      * (Experimental) Run on the latest bundle version of the Dag after clearing. If not specified, falls back to the DAG-level ``rerun_with_latest_version`` parameter, then the ``[core] rerun_with_latest_version`` config option, and finally ``False``.
      */
     run_on_latest_version?: boolean | null;
+    /**
+     * Whether to preserve task state store entries when clearing tasks.
+     */
+    keep_task_state?: boolean;
     note?: string | null;
     dag_runs?: Array<BulkDAGRunBody>;
 };
@@ -904,6 +914,10 @@ export type DAGRunClearBody = {
      * (Experimental) Run on the latest bundle version of the Dag after clearing. If not specified, falls back to the DAG-level ``rerun_with_latest_version`` parameter, then the ``[core] rerun_with_latest_version`` config option, and finally ``False``.
      */
     run_on_latest_version?: boolean | null;
+    /**
+     * Whether to preserve task state store entries when clearing tasks.
+     */
+    keep_task_state?: boolean;
     note?: string | null;
 };
 
@@ -2720,6 +2734,10 @@ export type category = 'info' | 'warning' | 'error';
 
 export type GetAssetsData = {
     dagIds?: Array<(string)>;
+    /**
+     * Only assets with at least one asset event (true) or with none (false).
+     */
+    hasEvents?: boolean | null;
     limit?: number;
     /**
      * Case-insensitive substring match (SQL `ILIKE`). Slower than `name_prefix_pattern` on large tables — see "Filtering with pattern parameters".
@@ -2774,6 +2792,10 @@ export type GetAssetAliasResponse = unknown;
 
 export type GetAssetEventsData = {
     assetId?: number | null;
+    /**
+     * Filter by how the event was created: scheduler, manual or asset_watcher.
+     */
+    eventType?: Array<AssetEventType>;
     limit?: number;
     /**
      * Case-insensitive substring match (SQL `ILIKE`). Slower than `name_prefix_pattern` on large tables — see "Filtering with pattern parameters".

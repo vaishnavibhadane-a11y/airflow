@@ -18,6 +18,7 @@ export class AssetService {
      * @param data.uriPrefixPattern Case-sensitive, index-friendly prefix match. See "Filtering with pattern parameters".
      * @param data.dagIds
      * @param data.onlyActive
+     * @param data.hasEvents Only assets with at least one asset event (true) or with none (false).
      * @param data.orderBy Attributes to order by, multi criteria sort is supported. Prefix with `-` for descending order. Supported attributes: `id, name, uri, created_at, updated_at`
      * @returns AssetCollectionResponse Successful Response
      * @throws ApiError
@@ -35,6 +36,7 @@ export class AssetService {
                 uri_prefix_pattern: data.uriPrefixPattern,
                 dag_ids: data.dagIds,
                 only_active: data.onlyActive,
+                has_events: data.hasEvents,
                 order_by: data.orderBy
             },
             errors: {
@@ -114,6 +116,7 @@ export class AssetService {
      * @param data.sourceTaskId
      * @param data.sourceRunId
      * @param data.sourceMapIndex
+     * @param data.eventType Filter by how the event was created: scheduler, manual or asset_watcher.
      * @param data.namePattern Case-insensitive substring match (SQL `ILIKE`). Slower than `name_prefix_pattern` on large tables — see "Filtering with pattern parameters".
      * @param data.namePrefixPattern Case-sensitive, index-friendly prefix match. See "Filtering with pattern parameters".
      * @param data.timestampGte
@@ -136,6 +139,7 @@ export class AssetService {
                 source_task_id: data.sourceTaskId,
                 source_run_id: data.sourceRunId,
                 source_map_index: data.sourceMapIndex,
+                event_type: data.eventType,
                 name_pattern: data.namePattern,
                 name_prefix_pattern: data.namePrefixPattern,
                 timestamp_gte: data.timestampGte,
