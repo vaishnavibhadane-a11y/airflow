@@ -1864,7 +1864,6 @@ def _terminal_failure(ti: RuntimeTaskInstance) -> TaskState:
         rendered_map_index=ti.rendered_map_index,
     )
 
-
 def _handle_current_task_failed(
     ti: RuntimeTaskInstance,
     exception: BaseException,
@@ -1876,49 +1875,43 @@ def _handle_current_task_failed(
 
     This is the entry point every failure path routes through. When the policy
     returns FAIL the task is marked as failed immediately, bypassing the normal
-    retry-count check.  When it returns RETRY with a custom delay, that delay is
-    forwarded in the ``RetryTask`` message.  For DEFAULT (or when no policy is
+    retry-count check. When it returns RETRY with a custom delay, that delay is
+    forwarded in the ``RetryTask`` message. For DEFAULT (or when no policy is
     configured), the standard ``_finalize_task_failure`` logic runs.
     """
     from airflow.sdk.definitions.retry_policy import RetryAction
 
     decision = _evaluate_retry_policy(ti, exception, log, context)
     if decision is not None and decision.action == RetryAction.FAIL:
-        ti.end_date = datetime.now(tz=timezone.utc)
-        return (
-            TaskState(
-                state=TaskInstanceState.FAILED,
-                end_date=ti.end_date,
-                rendered_map_index=ti.rendered_map_index,
-            ),
-            TaskInstanceState.FAILED,
-        )
+        return _finalize_task_failure(ti, context=context, log=log, can_retry=False)
     if decision is not None and decision.action == RetryAction.RETRY:
         return _finalize_task_failure(
-            ti, retry_delay_override=decision.retry_delay, retry_reason=decision.reason
+            ti,
+            retry_delay_override=decision.retry_delay,
+            retry_reason=decision.reason,
+            context=context,
+            log=log,
         )
-    return _finalize_task_failure(ti)
-
+    return _finalize_task_failure(ti, context=context, log=log)
 
 def _finalize_task_failure(
     ti: RuntimeTaskInstance,
     retry_delay_override: timedelta | None = None,
     retry_reason: str | None = None,
+    context: Context | None = None,
+    log: Logger | None = None,
+    can_retry: bool = True,
 ) -> tuple[RetryTask, TaskInstanceState] | tuple[TaskState, TaskInstanceState]:
     """
     Record failure metrics and build the standard retry-or-fail outcome.
 
     Returns an ``UP_FOR_RETRY`` ``RetryTask`` when the server marked the task
-    retry-eligible (optionally carrying a policy-supplied delay/reason), else a
-    ``FAILED`` ``TaskState``. This is the default path; retry-policy overrides
-    are decided in :func:`_handle_current_task_failed` before this is called.
+    retry-eligible and retries are permitted, else a ``FAILED`` ``TaskState``.
     """
     end_date = datetime.now(tz=timezone.utc)
     ti.end_date = end_date
 
-    # Record operator and task instance failed metrics. One failure is one increment even
-    # if this runs twice, which happens when a first pass raised after counting -- see
-    # `_handle_handler_failure`.
+    # 1. Record operator and task instance failure metrics
     if not ti._failure_metrics_emitted:
         operator = ti.task.__class__.__name__
         stats_tags = ti.stats_tags
@@ -1927,19 +1920,39 @@ def _finalize_task_failure(
         stats.incr("ti_failures", tags=stats_tags)
         ti._failure_metrics_emitted = True
 
-    if ti._ti_context_from_server and ti._ti_context_from_server.should_retry:
+    # 2. Return RetryTask only when retries are permitted and task is retry-eligible
+    if can_retry and ti._ti_context_from_server and ti._ti_context_from_server.should_retry:
         retry_kwargs: dict[str, Any] = {"end_date": end_date}
         if retry_delay_override is not None:
             retry_kwargs["retry_delay_seconds"] = retry_delay_override.total_seconds()
         if retry_reason is not None:
             retry_kwargs["retry_reason"] = retry_reason[:500]
         return RetryTask(**retry_kwargs), TaskInstanceState.UP_FOR_RETRY
+
+    # 3. Terminal failure path: resolve template context if not passed
+    if context is None:
+        try:
+            context = ti.get_template_context()
+        except Exception:
+            context = None
+
+    # 4. Invoke cleanup hook exactly once on terminal failure
+    if context is not None:
+        try:
+            ti.task.on_task_failed(context)
+        except Exception:
+            if log:
+                log.exception("Failed to execute on_task_failed hook for task %s", ti.task_id)
+
     return (
         TaskState(
-            state=TaskInstanceState.FAILED, end_date=end_date, rendered_map_index=ti.rendered_map_index
+            state=TaskInstanceState.FAILED,
+            end_date=end_date,
+            rendered_map_index=ti.rendered_map_index,
         ),
         TaskInstanceState.FAILED,
     )
+
 
 
 def _handle_trigger_dag_run(
