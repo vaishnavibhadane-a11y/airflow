@@ -265,6 +265,7 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     "retry_policy": None,
     "trigger_rule": DEFAULT_TRIGGER_RULE,
     "wait_for_past_depends_before_skipping": DEFAULT_WAIT_FOR_PAST_DEPENDS_BEFORE_SKIPPING,
+    "depends_on_previous_task_ids": [],
     "wait_for_downstream": False,
     "weight_rule": DEFAULT_WEIGHT_RULE,
 }
@@ -305,6 +306,7 @@ if TYPE_CHECKING:
         depends_on_past: bool = ...,
         ignore_first_depends_on_past: bool = ...,
         wait_for_past_depends_before_skipping: bool = ...,
+        depends_on_previous_task_ids: Iterable[str] | None = ...,
         wait_for_downstream: bool = ...,
         retries: int | None = ...,
         queue: str = ...,
@@ -624,6 +626,7 @@ BASEOPERATOR_ARGS_EXPECTED_TYPES = {
     "depends_on_past": bool,
     "ignore_first_depends_on_past": bool,
     "wait_for_past_depends_before_skipping": bool,
+    "depends_on_previous_task_ids": list,
     "wait_for_downstream": bool,
     "priority_weight": int,
     "queue": str,
@@ -728,6 +731,9 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
     :param wait_for_past_depends_before_skipping: when set to true, if the task instance
         should be marked as skipped, and depends_on_past is true, the ti will stay on None state
         waiting the task of the previous run
+    :param depends_on_previous_task_ids: it takes the task ids from the previous Dag run that this
+        task waits for. SUCCESS or SKIPPED counts as satisfied, and a listed task with no row in
+        the previous run counts as satisfied.
     :param wait_for_downstream: when set to true, an instance of task
         X will wait for tasks immediately downstream of the previous instance
         of task X to finish successfully or be skipped before it runs. This is useful if the
@@ -895,6 +901,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
     depends_on_past: bool = False
     ignore_first_depends_on_past: bool = DEFAULT_IGNORE_FIRST_DEPENDS_ON_PAST
     wait_for_past_depends_before_skipping: bool = DEFAULT_WAIT_FOR_PAST_DEPENDS_BEFORE_SKIPPING
+    depends_on_previous_task_ids: list[str] = field(default_factory=list)
     wait_for_downstream: bool = False
 
     # At execution_time this becomes a normal dict
@@ -1061,6 +1068,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
         depends_on_past: bool = False,
         ignore_first_depends_on_past: bool = DEFAULT_IGNORE_FIRST_DEPENDS_ON_PAST,
         wait_for_past_depends_before_skipping: bool = DEFAULT_WAIT_FOR_PAST_DEPENDS_BEFORE_SKIPPING,
+        depends_on_previous_task_ids: Iterable[str] | None = None,
         wait_for_downstream: bool = False,
         dag: DAG | None = None,
         params: collections.abc.MutableMapping[str, Any] | None = None,
@@ -1195,6 +1203,9 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
         self.depends_on_past: bool = depends_on_past
         self.ignore_first_depends_on_past: bool = ignore_first_depends_on_past
         self.wait_for_past_depends_before_skipping: bool = wait_for_past_depends_before_skipping
+        if isinstance(depends_on_previous_task_ids, str):
+            raise TypeError("depends_on_previous_task_ids must be a list of task ids, not a single string.")
+        self.depends_on_previous_task_ids: list[str] = list(depends_on_previous_task_ids or [])
         self.wait_for_downstream: bool = wait_for_downstream
         if wait_for_downstream:
             self.depends_on_past = True

@@ -37,6 +37,40 @@ if TYPE_CHECKING:
 _SUCCESSFUL_STATES = (TaskInstanceState.SKIPPED, TaskInstanceState.SUCCESS)
 
 
+def is_first_backfill_run(dr: DagRun, *, session: Session) -> bool:
+    if not dr.backfill_id:
+        return False
+
+    sort_ordinal = session.scalar(
+        select(BackfillDagRun.sort_ordinal).where(
+            BackfillDagRun.backfill_id == dr.backfill_id,
+            BackfillDagRun.dag_run_id == dr.id,
+        )
+    )
+
+    return sort_ordinal == 1
+
+
+def get_previous_dagrun_to_check(ti: TI, dr: DagRun, *, session: Session) -> DagRun | None:
+    catchup = ti.task.dag and ti.task.dag.catchup
+    if catchup:
+        last_dagrun = DagRun.get_previous_scheduled_dagrun(dr.id, session=session)
+    else:
+        last_dagrun = DagRun.get_previous_dagrun(dr, session=session)
+
+    if not last_dagrun:
+        return None
+
+    if (
+        catchup
+        and ti.task.start_date is not None
+        and last_dagrun.logical_date is not None
+        and last_dagrun.logical_date < ti.task.start_date
+    ):
+        return None
+    return last_dagrun
+
+
 class PrevDagrunDep(BaseTIDep):
     """
     Is the past dagrun in a state that allows this task instance to run.
@@ -141,41 +175,18 @@ class PrevDagrunDep(BaseTIDep):
             return
 
         dr = ti.get_dagrun(session=session)
-        if dr.backfill_id:
-            sort_ordinal = session.scalar(
-                select(BackfillDagRun.sort_ordinal).where(
-                    BackfillDagRun.backfill_id == dr.backfill_id,
-                    BackfillDagRun.dag_run_id == dr.id,
-                )
-            )
-            if sort_ordinal == 1:
-                yield self._passing_status(reason="Task instance is first run in a backfill.")
-                return
+        if is_first_backfill_run(dr, session=session):
+            yield self._passing_status(reason="Task instance is first run in a backfill.")
+            return
 
         if not dr:
             self._push_past_deps_met_xcom_if_needed(ti, dep_context)
             yield self._passing_status(reason="This task instance does not belong to a DAG.")
             return
 
-        # Don't depend on the previous task instance if we are the first task.
-        catchup = ti.task.dag and ti.task.dag.catchup
-        if catchup:
-            last_dagrun = DagRun.get_previous_scheduled_dagrun(dr.id, session=session)
-        else:
-            last_dagrun = DagRun.get_previous_dagrun(dr, session=session)
-        # First ever run for this DAG.
-        if not last_dagrun:
-            self._push_past_deps_met_xcom_if_needed(ti, dep_context)
-            yield self._passing_status(reason="This task instance was the first task instance for its task.")
-            return
+        last_dagrun = get_previous_dagrun_to_check(ti, dr, session=session)
 
-        # There was a DAG run, but the task wasn't active back then.
-        if (
-            catchup
-            and ti.task.start_date is not None
-            and last_dagrun.logical_date is not None
-            and last_dagrun.logical_date < ti.task.start_date
-        ):
+        if last_dagrun is None:
             self._push_past_deps_met_xcom_if_needed(ti, dep_context)
             yield self._passing_status(reason="This task instance was the first task instance for its task.")
             return

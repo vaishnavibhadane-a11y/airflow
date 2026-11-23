@@ -487,6 +487,14 @@ class MappedOperator(AbstractOperator):
         self.partial_kwargs["wait_for_downstream"] = value
 
     @property
+    def depends_on_previous_task_ids(self) -> list[str]:
+        return list(self.partial_kwargs.get("depends_on_previous_task_ids") or [])
+
+    @depends_on_previous_task_ids.setter
+    def depends_on_previous_task_ids(self, value: list[str]) -> None:
+        self.partial_kwargs["depends_on_previous_task_ids"] = value
+
+    @property
     def retries(self) -> int:
         return self.partial_kwargs.get("retries", DEFAULT_RETRIES)
 
