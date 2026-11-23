@@ -22,6 +22,7 @@ import contextvars
 import functools
 import json
 import os
+import signal
 import textwrap
 import time
 from collections.abc import Iterable
@@ -4776,9 +4777,7 @@ class TestTaskRunnerCallsListeners:
     def test_task_runner_calls_up_for_retry_listener_on_retry(
         self, mocked_parse, mock_supervisor_comms, listener_manager
     ):
-        listener, error = self._finalize_with_retry_listener(
-            listener_manager, TaskInstanceState.UP_FOR_RETRY
-        )
+        listener, error = self._finalize_with_retry_listener(listener_manager, TaskInstanceState.UP_FOR_RETRY)
 
         assert listener.events == ["failed", "up_for_retry"]
         assert listener.errors["up_for_retry"] is error
@@ -5300,7 +5299,7 @@ class TestTaskRunnerCallsCallbacks:
 class TestTriggerDagRunOperator:
     """Tests to verify various aspects of TriggerDagRunOperator"""
 
-    @time_machine.travel("2025-01-01 00:00:00", tick=False)
+    @time_machine.travel("2025-01-01T00:00:00+00:00", tick=False)
     def test_handle_trigger_dag_run(self, create_runtime_ti, mock_supervisor_comms):
         """Test that TriggerDagRunOperator (with default args) sends the correct message to the Supervisor"""
         from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
@@ -5321,7 +5320,7 @@ class TestTriggerDagRunOperator:
 
         expected_calls = [
             mock.call.send(
-                msg=TriggerDagRun(
+                TriggerDagRun(
                     dag_id="test_dag",
                     run_id="test_run_id",
                     reset_dag_run=False,
@@ -6753,10 +6752,10 @@ class TestRegisterDeserializationAllowedClasses:
             _register_deserialization_allowed_classes(dag, structlog.get_logger())
 
 
-
 def test_on_term_calls_on_kill_and_raises_terminated(create_runtime_ti):
     """Verify that _on_term signal handler executes on_kill and raises AirflowTaskTerminated."""
     import signal
+
     from airflow.sdk.bases.operator import BaseOperator
     from airflow.sdk.execution_time import task_runner
     from airflow.utils.state import TaskInstanceState
@@ -6798,3 +6797,43 @@ def test_on_term_calls_on_kill_and_raises_terminated(create_runtime_ti):
         assert final_state == TaskInstanceState.FAILED
 
     assert isinstance(error, task_runner.AirflowTaskTerminated)
+
+
+class TestTaskTermination:
+    """Tests for SIGTERM handling during task execution."""
+
+    def test_sigterm_during_execution_marks_task_failed(
+        self, create_runtime_ti, mock_supervisor_comms, monkeypatch
+    ):
+        class TerminatedOperator(BaseOperator):
+            def execute(self, context):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return "unexpected-success"
+
+            def on_kill(self):
+                self.killed = True
+
+        task = TerminatedOperator(task_id="sigterm_test")
+        task.killed = False
+
+        ti = create_runtime_ti(
+            task=task,
+            dag_id="sigterm_dag",
+        )
+        original_handler = signal.getsignal(signal.SIGTERM)
+
+        try:
+            run(
+                ti,
+                context=ti.get_template_context(),
+                log=mock.MagicMock(),
+            )
+        finally:
+            signal.signal(signal.SIGTERM, original_handler)
+
+        assert ti.task.killed is True
+        assert ti.state == TaskInstanceState.FAILED
+        assert not any(
+            isinstance(call.kwargs.get("msg"), SucceedTask)
+            for call in mock_supervisor_comms.send.call_args_list
+        )

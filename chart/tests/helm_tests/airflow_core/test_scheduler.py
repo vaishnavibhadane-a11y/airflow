@@ -46,7 +46,7 @@ class TestScheduler:
         ],
     )
     def test_scheduler_kind(self, executor, workers_values, kind):
-        """Test scheduler kind is StatefulSet only with a local executor & worker persistence is enabled."""
+        """Test scheduler kind falls back to Celery persistence when scheduler persistence is unset."""
         docs = render_chart(
             values={
                 "executor": executor,
@@ -56,6 +56,69 @@ class TestScheduler:
         )
 
         assert kind == jmespath.search("kind", docs[0])
+
+    @pytest.mark.parametrize(
+        ("scheduler_enabled", "celery_enabled", "kind"),
+        [
+            (True, False, "StatefulSet"),
+            (False, True, "Deployment"),
+        ],
+    )
+    def test_scheduler_persistence_is_independent_from_celery(
+        self, scheduler_enabled, celery_enabled, kind
+    ):
+        docs = render_chart(
+            values={
+                "executor": "LocalExecutor",
+                "scheduler": {"persistence": {"enabled": scheduler_enabled}},
+                "workers": {"celery": {"persistence": {"enabled": celery_enabled}}},
+            },
+            show_only=["templates/scheduler/scheduler-deployment.yaml"],
+        )
+
+        assert kind == jmespath.search("kind", docs[0])
+
+    def test_scheduler_persistence_configuration_falls_back_to_celery(self):
+        docs = render_chart(
+            values={
+                "executor": "LocalExecutor",
+                "logs": {"persistence": {"enabled": False}},
+                "workers": {
+                    "celery": {
+                        "persistence": {
+                            "enabled": True,
+                            "size": "42Gi",
+                            "storageClassName": "legacy-storage",
+                            "annotations": {"legacy": "true"},
+                            "persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Delete"},
+                        }
+                    }
+                },
+            },
+            show_only=["templates/scheduler/scheduler-deployment.yaml"],
+        )
+
+        assert jmespath.search("kind", docs[0]) == "StatefulSet"
+        assert (
+            jmespath.search(
+                "spec.volumeClaimTemplates[0].spec.resources.requests.storage",
+                docs[0],
+            )
+            == "42Gi"
+        )
+        assert (
+            jmespath.search(
+                "spec.volumeClaimTemplates[0].spec.storageClassName",
+                docs[0],
+            )
+            == "legacy-storage"
+        )
+        assert jmespath.search("spec.volumeClaimTemplates[0].metadata.annotations", docs[0]) == {
+            "legacy": "true"
+        }
+        assert jmespath.search("spec.persistentVolumeClaimRetentionPolicy", docs[0]) == {
+            "whenDeleted": "Delete"
+        }
 
     def test_should_add_extra_containers(self):
         docs = render_chart(

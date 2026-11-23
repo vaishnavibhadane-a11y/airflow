@@ -107,6 +107,7 @@ from airflow.models.pool import normalize_pool_name_for_stats
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancekey import TaskInstanceKey
+from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.team import Team
 from airflow.models.trigger import TRIGGER_FAIL_REPR, Trigger, TriggerFailureReason, handle_event_submit
 from airflow.observability.metrics import stats_utils
@@ -661,7 +662,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 .where(
                     func.coalesce(dr_task_concurrency_subquery.c.task_per_dr_count, 0) < DM.max_active_tasks
                 )
-                .order_by(-TI.priority_weight, DR.logical_date, TI.map_index)
+                .order_by(-TI.priority_weight, func.coalesce(DR.logical_date, DR.run_after), TI.map_index)
             )
 
             # Starvation filters should be applied before computing the row_num based on the
@@ -695,7 +696,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     DM.max_active_tasks.label("dr_max_active_tasks"),
                     # Create columns for the order_by checks here for sqlite.
                     TI.priority_weight.label("priority_weight_for_ordering"),
-                    DR.logical_date.label("logical_date_for_ordering"),
+                    func.coalesce(DR.logical_date, DR.run_after).label("logical_date_for_ordering"),
                     TI.map_index.label("map_index_for_ordering"),
                 )
             ).subquery()
@@ -1503,6 +1504,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ti.state == TaskInstanceState.RUNNING
                     and state == TaskInstanceState.SUCCESS
                     and ti.next_method is None
+                )
+                or (
+                    # Reschedule-mode sensor: scheduler moved TI to scheduled or queued
+                    # for next poke before the executor success from the prior poke was drained.
+                    ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
+                    and state == TaskInstanceState.SUCCESS
+                    and ti.next_method is None
+                    and session.query(
+                        session.query(TaskReschedule).filter(TaskReschedule.ti_id == ti.id).exists()
+                    ).scalar()
                 )
             )
 
@@ -2770,6 +2781,19 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                         }
                     ),
                 )
+
+            if dag_run.bundle_version is not None and dag_run.created_dag_version_id is None:
+                self.log.error(
+                    "Queued DagRun '%s' for DAG '%s' has an unresolvable pinned version "
+                    "(bundle_version=%s, created_dag_version_id=None); marking run as failed",
+                    dag_run.run_id,
+                    dag_run.dag_id,
+                    dag_run.bundle_version,
+                )
+                dag_run.set_state(DagRunState.FAILED)
+                
+               
+            dag = dag_run.dag = cached_get_dag(dag_run)
 
         # cache saves time during scheduling of many dag_runs for same dag
         cached_get_dag: Callable[[DagRun], SerializedDAG | None] = lru_cache()(
