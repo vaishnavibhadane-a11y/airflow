@@ -4134,7 +4134,7 @@ def test_clear_task_instances_recalculates_dagrun_queued_deadlines(dag_maker, se
 
     assert recalculated_count == 2
 
-def test_add_queued_at_deadline(session, dag, dag_run, interval_payload, deadline_time):
+def _add_queued_at_deadline(session, dag, dag_run, interval_payload, deadline_time):
     serialized_dag_id = session.scalar(
         select(SerializedDagModel.id).where(SerializedDagModel.dag_id == dag.dag_id)
     )
@@ -4194,7 +4194,7 @@ def test_clear_task_instances_leaves_unresolvable_deadline_unchanged(dag_maker, 
     session.flush()
 
     original_deadline_time = original_queued_at + datetime.timedelta(minutes=30)
-    test_add_queued_at_deadline(session, dag, dag_run, interval_payload, original_deadline_time)
+    _add_queued_at_deadline(session, dag, dag_run, interval_payload, original_deadline_time)
 
     tis = session.scalars(select(TI).where(TI.dag_id == dag.dag_id, TI.run_id == dag_run.run_id)).all()
     clear_task_instances(tis, session)
