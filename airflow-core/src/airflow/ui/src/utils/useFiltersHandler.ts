@@ -57,6 +57,7 @@ const handleDateRangeChange = (
 
 export type FilterableSearchParamsKeys =
   | SearchParamsKeys.ASSET_EVENT_DATE_RANGE
+  | SearchParamsKeys.ASSET_EVENT_TYPE
   | SearchParamsKeys.BODY_SEARCH
   | SearchParamsKeys.BUNDLE_VERSION
   | SearchParamsKeys.CONF_CONTAINS

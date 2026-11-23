@@ -400,6 +400,17 @@ paths:
           - type: integer
           - type: 'null'
           title: Source Map Index
+      - name: event_type
+        in: query
+        required: false
+        schema:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssetEventType'
+          description: 'Filter by how the event was created: scheduler, manual or
+            asset_watcher.'
+          title: Event Type
+        description: 'Filter by how the event was created: scheduler, manual or asset_watcher.'
       - name: name_pattern
         in: query
         required: false
@@ -11003,6 +11014,10 @@ components:
           - type: string
           - type: 'null'
           title: Partition Key
+        event_type:
+          anyOf:
+          - $ref: '#/components/schemas/AssetEventType'
+          - type: 'null'
       type: object
       required:
       - id
@@ -11012,6 +11027,14 @@ components:
       - timestamp
       title: AssetEventResponse
       description: Asset event serializer for responses.
+    AssetEventType:
+      type: string
+      enum:
+      - scheduler
+      - manual
+      - asset_watcher
+      title: AssetEventType
+      description: How an asset event was created.
     AssetResponse:
       properties:
         id:
@@ -11666,6 +11689,12 @@ components:
             after clearing. If not specified, falls back to the DAG-level ``rerun_with_latest_version``
             parameter, then the ``[core] rerun_with_latest_version`` config option,
             and finally ``False``.
+        keep_task_state:
+          type: boolean
+          title: Keep Task State
+          description: Whether to preserve task state store entries when clearing
+            tasks.
+          default: false
         note:
           anyOf:
           - type: string
@@ -13069,6 +13098,12 @@ components:
             after clearing. If not specified, falls back to the DAG-level ``rerun_with_latest_version``
             parameter, then the ``[core] rerun_with_latest_version`` config option,
             and finally ``False``.
+        keep_task_state:
+          type: boolean
+          title: Keep Task State
+          description: Whether to preserve task state store entries when clearing
+            tasks.
+          default: false
         note:
           anyOf:
           - type: string

@@ -107,6 +107,7 @@ from airflow.models.pool import normalize_pool_name_for_stats
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancekey import TaskInstanceKey
+from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.team import Team
 from airflow.models.trigger import TRIGGER_FAIL_REPR, Trigger, TriggerFailureReason, handle_event_submit
 from airflow.observability.metrics import stats_utils
@@ -1503,6 +1504,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ti.state == TaskInstanceState.RUNNING
                     and state == TaskInstanceState.SUCCESS
                     and ti.next_method is None
+                )
+                or (
+                    # Reschedule-mode sensor: scheduler moved TI to scheduled or queued
+                    # for next poke before the executor success from the prior poke was drained.
+                    ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
+                    and state == TaskInstanceState.SUCCESS
+                    and ti.next_method is None
+                    and session.query(
+                        session.query(TaskReschedule).filter(TaskReschedule.ti_id == ti.id).exists()
+                    ).scalar()
                 )
             )
 
