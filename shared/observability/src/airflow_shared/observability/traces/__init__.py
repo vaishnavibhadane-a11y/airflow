@@ -212,6 +212,9 @@ def _load_exporter_from_env() -> SpanExporter:
 
 
 def configure_otel(conf: ConfigParser):
+    if _adopt_existing_tracer_provider():
+        return
+    
     otel_on = conf.getboolean("traces", "otel_on", fallback=False)
     if not otel_on:
         return
@@ -232,3 +235,19 @@ def configure_otel(conf: ConfigParser):
     provider = TracerProvider(id_generator=OverrideableRandomIdGenerator(), resource=resource)
     provider.add_span_processor(BatchSpanProcessor(_load_exporter_from_env()))
     trace.set_tracer_provider(provider)
+
+
+def _adopt_existing_tracer_provider() -> bool:
+    provider = trace.get_tracer_provider()
+
+    if not isinstance(provider, TracerProvider):
+        return False
+
+    if not isinstance(provider.id_generator, OverrideableRandomIdGenerator):
+        provider.id_generator = OverrideableRandomIdGenerator()
+
+        log.warning(
+            OverrideableRandomIdGenerator.__name__,
+        )
+
+    return True
