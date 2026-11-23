@@ -23,19 +23,63 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from airflow.providers.common.compat.sdk import conf
 
+from airflow.api_fastapi.app import API_ROOT_PATH, AUTH_MANAGER_FASTAPI_APP_PREFIX
+from airflow.providers.common.compat.sdk import conf 
+
 if TYPE_CHECKING:
+    from _typeshed.wsgi import StartResponse, WSGIApplication, WSGIEnvironment
     from flask import Flask
+
+AUTH_MOUNT_PATH_KEY = "airflow.fab.auth_mount_path"
+
+def get_auth_mount_path() -> str:
+    """Return the auth manager mount path (e.g ``/auth``), relative to the API root path."""
+    return AUTH_MANAGER_FASTAPI_APP_PREFIX.removeprefix(API_ROOT_PATH.removesuffix("/"))
+
+class _StashAuthMountPath:
+    """
+    Take the mount path out of ``SCRIPT_NAME`` before ``ProxyFix`` runs.
+
+    ``ProxyFix`` assigns ``X-Forwarded-Prefix`` to ``SCRIPT_NAME`` outright, which would
+    drop the ``/auth`` segment and make every ``url_for`` result point outside the FAB app.
+    """
+    def __init__(self, app: WSGIApplication, mount_path: str) -> None:
+        self.app = app
+        self.mount_path = mount_path
+
+    def __call__(self, environ: WSGIEnvironment, start_response: StartResponse):
+        script_name = environ.get("SCRIPT_NAME", "")
+        if self.mount_path and script_name.endswith(self.mount_path):
+            environ["SCRIPT_NAME"] = script_name.removesuffix(self.mount_path)
+            environ[AUTH_MOUNT_PATH_KEY] = self.mount_path
+        return self.app(environ, start_response)
+
+class _RestoreAuthMountPath:
+    """
+    Append the stashed mount path to whatever prefix 
+    ``ProxyFix`` left in ``SCRIPT_NAME``.
+    """
+    def __init__(self, app: WSGIApplication) -> None:
+        self.app = app
+
+    def __call__(self, environ: WSGIEnvironment, start_response: StartResponse):
+        mount_path = environ.pop(AUTH_MOUNT_PATH_KEY, "")
+        if mount_path:
+            environ["SCRIPT_NAME"] = environ.get("SCRIPT_NAME", "").rstrip("/") + mount_path
+        return self.app(environ, start_response)
 
 
 def init_wsgi_middleware(flask_app: Flask) -> None:
     """Handle X-Forwarded-* headers and base_url support."""
     # Apply ProxyFix middleware
     if conf.getboolean("fab", "ENABLE_PROXY_FIX"):
-        flask_app.wsgi_app = ProxyFix(  # type: ignore
-            flask_app.wsgi_app,
+        flask_app.wsgi_app = _StashAuthMountPath(ProxyFix(  # type: ignore
+            _RestoreAuthMountPath(flask_app.wsgi_app),
             x_for=conf.getint("fab", "PROXY_FIX_X_FOR", fallback=1),
             x_proto=conf.getint("fab", "PROXY_FIX_X_PROTO", fallback=1),
             x_host=conf.getint("fab", "PROXY_FIX_X_HOST", fallback=1),
             x_port=conf.getint("fab", "PROXY_FIX_X_PORT", fallback=1),
             x_prefix=conf.getint("fab", "PROXY_FIX_X_PREFIX", fallback=1),
-        )
+        ),
+        mount_path=get_auth_mount_path(),
+    )
