@@ -1212,12 +1212,27 @@ class WatchedSubprocess:
             return self._exit_code
 
         try:
-            self._exit_code = self._process.wait(timeout=0)
+            exit_code = self._process.wait(timeout=0)
         except self._process.TimeoutExpired:
             if raise_on_timeout:
                 raise
         else:
             self._process_exit_monotonic = time.monotonic()
+
+            if exit_code is None:
+                # psutil returns None (instead of raising) when the process is gone but its exit
+                # status was already collected by someone else e.g. SIGCHLD set to SIG_IGN, or
+                # another waitpid() in this process. The process has exited; without this we would
+                # wait for it forever. Use -1 like kill() does when the process is already gone.
+                self._exit_code = -1
+                self.process_log.warning(
+                    "Task process exited but its exit status could not be collected; "
+                    "it was probably reaped by another process",
+                    pid=self.pid,
+                )
+                return self._exit_code
+            
+            self._exit_code = exit_code
 
             if expect_signal is not None and self._exit_code == -expect_signal:
                 # Bypass logging, the caller expected us to exit with this
