@@ -54,8 +54,51 @@ _CALLBACK_STATE_FAILED = "failed"
 _ASYNC_CALLBACK_CLASSNAME = "airflow.sdk.definitions.deadline.AsyncCallback"
 
 
+def _serialize_extended(value):
+    if isinstance(value, dict):
+        return {"__type": "dict", "__var": {k: _serialize_extended(v) for k, v in value.items()}}
+    if isinstance(value, list):
+        return [_serialize_extended(item) for item in value]
+    return value
+
+
+def _deserialize_extended(value):
+    if isinstance(value, dict):
+        if value.get("__type") == "dict" and isinstance(value.get("__var"), dict):
+            return {k: _deserialize_extended(v) for k, v in value["__var"].items()}
+        return {k: _deserialize_extended(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deserialize_extended(item) for item in value]
+    return value
+
+
 def _upgrade_postgresql(conn, batch_size):
     """Writable CTE per batch: SELECT window → INSERT callback → UPDATE deadline in one round-trip."""
+    conn.execute(
+        sa.text("""
+            CREATE OR REPLACE FUNCTION pg_temp.encode_extended(node jsonb) RETURNS jsonb AS $$
+            DECLARE
+                k text;
+                v jsonb;
+                out jsonb := '{}'::jsonb;
+            BEGIN
+                IF jsonb_typeof(node) = 'object' THEN
+                    FOR k, v IN SELECT * FROM jsonb_each(node) LOOP
+                        out := out || jsonb_build_object(k, pg_temp.encode_extended(v));
+                    END LOOP;
+                    RETURN jsonb_build_object('__type', 'dict', '__var', out);
+                ELSIF jsonb_typeof(node) = 'array' THEN
+                    RETURN COALESCE(
+                        (SELECT jsonb_agg(pg_temp.encode_extended(e)) FROM jsonb_array_elements(node) e),
+                        '[]'::jsonb
+                    );
+                END IF;
+                RETURN node;
+            END;
+            $$ LANGUAGE plpgsql;
+        """)
+    )
+
     timestamp = datetime.now(timezone.utc)
     batch_num = 0
     last_id = "00000000-0000-0000-0000-000000000000"
@@ -70,7 +113,7 @@ def _upgrade_postgresql(conn, batch_size):
                         gen_random_uuid() AS callback_id,
                         COALESCE(dr.dag_id, '') AS dag_id,
                         COALESCE(d.callback::jsonb->'__data__'->>'path', '') AS cb_path,
-                        COALESCE(NULLIF(d.callback::jsonb->'__data__'->'kwargs', 'null'::jsonb), '{}'::jsonb) AS cb_kwargs,
+                        CASE WHEN jsonb_typeof(d.callback::jsonb->'__data__'->'kwargs') = 'object' THEN d.callback::jsonb->'__data__'->'kwargs' ELSE '{}'::jsonb END AS cb_kwargs,
                         CASE
                             WHEN d.callback_state IN (:state_success, :state_failed) THEN d.callback_state
                             ELSE :state_pending
@@ -88,14 +131,13 @@ def _upgrade_postgresql(conn, batch_size):
                         b.callback_id,
                         :cb_type,
                         :fetch_method,
-                        json_build_object(
-                            '__var', json_build_object(
+                        pg_temp.encode_extended(
+                            jsonb_build_object(
                                 'path', b.cb_path,
                                 'kwargs', b.cb_kwargs,
                                 'prefix', :prefix,
                                 'dag_id', b.dag_id
-                            ),
-                            '__type', 'dict'
+                            )
                         )::json,
                         b.cb_state,
                         1,
@@ -214,12 +256,14 @@ def _upgrade_mysql_sqlite(conn, batch_size):
             kwargs = cb_inner.get("kwargs", {})
             if not isinstance(kwargs, dict):
                 kwargs = {}
-            cb_data = {
-                "path": cb_inner.get("path", "") or "",
-                "kwargs": kwargs,
-                "prefix": _CALLBACK_METRICS_PREFIX,
-                "dag_id": row.dag_id or "",
-            }
+            cb_data = _serialize_extended(
+                {
+                    "path": cb_inner.get("path", "") or "",
+                    "kwargs": kwargs,
+                    "prefix": _CALLBACK_METRICS_PREFIX,
+                    "dag_id": row.dag_id or "",
+                }
+            )
 
             if row.callback_state in (_CALLBACK_STATE_SUCCESS, _CALLBACK_STATE_FAILED):
                 missed = True
@@ -299,6 +343,37 @@ def upgrade():
 
 def _downgrade_postgresql(conn, batch_size):
     """Batched keyset pagination: bounded UPDATE ... FROM callback per batch."""
+    conn.execute(
+        sa.text("""
+            CREATE OR REPLACE FUNCTION pg_temp.decode_extended(node jsonb) RETURNS jsonb AS $$
+            DECLARE
+                k text;
+                v jsonb;
+                out jsonb := '{}'::jsonb;
+            BEGIN
+                IF jsonb_typeof(node) = 'object' THEN
+                    IF node->>'__type' = 'dict' AND jsonb_typeof(node->'__var') = 'object' THEN
+                        FOR k, v IN SELECT * FROM jsonb_each(node->'__var') LOOP
+                            out := out || jsonb_build_object(k, pg_temp.decode_extended(v));
+                        END LOOP;
+                        RETURN out;
+                    END IF;
+                    FOR k, v IN SELECT * FROM jsonb_each(node) LOOP
+                        out := out || jsonb_build_object(k, pg_temp.decode_extended(v));
+                    END LOOP;
+                    RETURN out;
+                ELSIF jsonb_typeof(node) = 'array' THEN
+                    RETURN COALESCE(
+                        (SELECT jsonb_agg(pg_temp.decode_extended(e)) FROM jsonb_array_elements(node) e),
+                        '[]'::jsonb
+                    );
+                END IF;
+                RETURN node;
+            END;
+            $$ LANGUAGE plpgsql;
+        """)
+    )
+
     batch_num = 0
     total_migrated = 0
     last_id = "00000000-0000-0000-0000-000000000000"
@@ -321,10 +396,12 @@ def _downgrade_postgresql(conn, batch_size):
                 sa.text("""
                     UPDATE deadline d
                     SET callback = json_build_object(
-                            '__data__', json_build_object(
-                                'path', c.data::jsonb->'__var'->>'path',
-                                'kwargs', c.data::jsonb->'__var'->'kwargs'
-                            ),
+                    '__data__', json_build_object(
+                        'path', COALESCE(c.data::jsonb->'__var'->>'path', c.data::jsonb->>'path'),
+                        'kwargs', pg_temp.decode_extended(
+                            COALESCE(c.data::jsonb->'__var'->'kwargs', c.data::jsonb->'kwargs', '{}'::jsonb)
+                        ) - 'context'
+                    ),
                             '__classname__', :classname,
                             '__version__', 0
                         )::json,
@@ -356,10 +433,12 @@ def _downgrade_postgresql(conn, batch_size):
             sa.text("""
                 UPDATE deadline d
                 SET callback = json_build_object(
-                        '__data__', json_build_object(
-                            'path', c.data::jsonb->'__var'->>'path',
-                            'kwargs', c.data::jsonb->'__var'->'kwargs'
-                        ),
+                    '__data__', json_build_object(
+                        'path', COALESCE(c.data::jsonb->'__var'->>'path', c.data::jsonb->>'path'),
+                        'kwargs', pg_temp.decode_extended(
+                            COALESCE(c.data::jsonb->'__var'->'kwargs', c.data::jsonb->'kwargs', '{}'::jsonb)
+                        ) - 'context'
+                    ),
                         '__classname__', :classname,
                         '__version__', 0
                     )::json,
@@ -432,10 +511,16 @@ def _downgrade_mysql_sqlite(conn, batch_size):
             cb_data = (
                 row.callback_data if isinstance(row.callback_data, dict) else json.loads(row.callback_data)
             )
-            cb_inner = cb_data.get("__var", cb_data)
+            cb_inner = _deserialize_extended(cb_data)
+            if not isinstance(cb_inner, dict):
+                cb_inner = {}
+            kwargs = cb_inner.get("kwargs", {})
+            if not isinstance(kwargs, dict):
+                kwargs = {}
+            kwargs.pop("context", None)
 
             callback_serialized = {
-                "__data__": {"path": cb_inner.get("path", ""), "kwargs": cb_inner.get("kwargs", {})},
+                "__data__": {"path": cb_inner.get("path", ""), "kwargs": kwargs},
                 "__classname__": _ASYNC_CALLBACK_CLASSNAME,
                 "__version__": 0,
             }

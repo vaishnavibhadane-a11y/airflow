@@ -34,6 +34,8 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
+from airflow.serialization.serialized_objects import BaseSerialization
+
 from tests_common.test_utils.paths import AIRFLOW_CORE_SOURCES_PATH
 
 _MIGRATION_PATH = (
@@ -135,9 +137,19 @@ class TestMigration0094NullCallbackRepair:
         assert deadline_rows[0]["missed"] == 0  # SQLite: False -> 0
 
         cb_data = json.loads(callback_rows[0]["data"])
-        assert cb_data["path"] == ""
-        assert cb_data["kwargs"] == {}
-        assert cb_data["dag_id"] == "test_dag"
+        assert cb_data == {
+            "__type": "dict",
+            "__var": {
+                "path": "",
+                "kwargs": {"__type": "dict", "__var": {}},
+                "prefix": "deadline_alerts",
+                "dag_id": "test_dag",
+            },
+        }
+        deserialized = BaseSerialization.deserialize(cb_data)
+        assert deserialized["path"] == ""
+        assert deserialized["kwargs"] == {}
+        assert deserialized["dag_id"] == "test_dag"
 
     def test_mixed_null_and_valid_callbacks(self):
         """A batch with both NULL and well-formed rows must migrate both."""
@@ -171,8 +183,121 @@ class TestMigration0094NullCallbackRepair:
                 .all()
             )
 
-        by_id = {r["deadline_id"]: json.loads(r["data"]) for r in rows}
+        by_id = {r["deadline_id"]: BaseSerialization.deserialize(json.loads(r["data"])) for r in rows}
         assert by_id[null_id]["path"] == ""
         assert by_id[null_id]["kwargs"] == {}
         assert by_id[valid_id]["path"] == "mymodule.cb"
         assert by_id[valid_id]["kwargs"] == {"k": "v"}
+
+
+class TestMigration0094ExtendedJsonEncoding:
+    """Regression tests for #69980: recursive ExtendedJSON encoding & downgrade decoding."""
+
+    def test_nested_kwargs_and_empty_lists_encode_and_deserialize(self):
+        engine = _make_engine()
+        deadline_id = uuid.uuid4().hex
+        nested_kwargs = {
+            "tags": {"env": "prod", "owner": {"team": "data"}},
+            "empty_list": [],
+            "nested_list": [{"step": 1}, {"step": 2}],
+        }
+        inline_cb = json.dumps(
+            {
+                "__data__": {"path": "alerts.notify", "kwargs": nested_kwargs},
+                "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+                "__version__": 0,
+            }
+        )
+        with engine.begin() as conn:
+            _insert_dagrun(conn, dag_id="my_dag")
+            _insert_deadline(conn, deadline_id, callback=inline_cb)
+
+        with engine.begin() as conn:
+            _migration._upgrade_mysql_sqlite(conn, batch_size=10)
+
+        with engine.connect() as conn:
+            row = conn.execute(sa.text("SELECT data FROM callback")).mappings().one()
+
+        raw_data = json.loads(row["data"])
+        assert raw_data["__type"] == "dict"
+        assert raw_data["__var"]["kwargs"]["__type"] == "dict"
+        assert raw_data["__var"]["kwargs"]["__var"]["tags"]["__type"] == "dict"
+        assert raw_data["__var"]["kwargs"]["__var"]["tags"]["__var"]["owner"]["__type"] == "dict"
+        assert raw_data["__var"]["kwargs"]["__var"]["empty_list"] == []
+        assert raw_data["__var"]["kwargs"]["__var"]["nested_list"][0]["__type"] == "dict"
+
+        deserialized = BaseSerialization.deserialize(raw_data)
+        assert deserialized == {
+            "path": "alerts.notify",
+            "kwargs": nested_kwargs,
+            "prefix": "deadline_alerts",
+            "dag_id": "my_dag",
+        }
+
+    def test_downgrade_unwraps_extended_json_and_strips_context(self):
+        engine = _make_engine()
+        wrapped_deadline_id = uuid.uuid4().hex
+        wrapped_cb_id = uuid.uuid4().hex
+        unwrapped_deadline_id = uuid.uuid4().hex
+        unwrapped_cb_id = uuid.uuid4().hex
+
+        wrapped_payload = _migration._serialize_extended(
+            {
+                "path": "alerts.notify",
+                "kwargs": {
+                    "tags": {"env": "prod"},
+                    "context": {"dag_run": {"run_id": "manual__1"}},
+                },
+                "prefix": "deadline_alerts",
+                "dag_id": "my_dag",
+            }
+        )
+        # Simulate a legacy pre-fix row where callback.data was stored unwrapped
+        legacy_unwrapped_payload = {
+            "path": "alerts.legacy",
+            "kwargs": {"k": "v", "context": {"dag_run": {}}},
+            "prefix": "deadline_alerts",
+            "dag_id": "my_dag",
+        }
+
+        with engine.begin() as conn:
+            _insert_dagrun(conn, dag_id="my_dag")
+            conn.execute(
+                sa.text(
+                    "INSERT INTO callback (id, type, fetch_method, data, state, priority_weight, created_at)"
+                    " VALUES (:id, 'triggerer', 'import_path', :data, 'pending', 1, '2025-01-01')"
+                ),
+                [
+                    {"id": wrapped_cb_id, "data": json.dumps(wrapped_payload)},
+                    {"id": unwrapped_cb_id, "data": json.dumps(legacy_unwrapped_payload)},
+                ],
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO deadline (id, dagrun_id, deadline_time, callback, callback_state, callback_id, missed)"
+                    " VALUES (:id, 1, '2025-01-01', NULL, NULL, :cb_id, 0)"
+                ),
+                [
+                    {"id": wrapped_deadline_id, "cb_id": wrapped_cb_id},
+                    {"id": unwrapped_deadline_id, "cb_id": unwrapped_cb_id},
+                ],
+            )
+
+        with engine.begin() as conn:
+            _migration._downgrade_mysql_sqlite(conn, batch_size=10)
+
+        with engine.connect() as conn:
+            rows = conn.execute(sa.text("SELECT id, callback, callback_id FROM deadline")).mappings().all()
+
+        by_id = {r["id"]: r for r in rows}
+        assert by_id[wrapped_deadline_id]["callback_id"] is None
+        assert json.loads(by_id[wrapped_deadline_id]["callback"]) == {
+            "__data__": {"path": "alerts.notify", "kwargs": {"tags": {"env": "prod"}}},
+            "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+            "__version__": 0,
+        }
+        assert json.loads(by_id[unwrapped_deadline_id]["callback"]) == {
+            "__data__": {"path": "alerts.legacy", "kwargs": {"k": "v"}},
+            "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+            "__version__": 0,
+        }
