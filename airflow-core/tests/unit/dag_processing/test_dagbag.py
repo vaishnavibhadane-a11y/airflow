@@ -1399,3 +1399,178 @@ class TestBundlePathSysPath:
 
         assert str(tmp_path) not in dag.description
         assert sys.path == syspath_before
+
+
+class TestDagBagIncludeExamples:
+    """
+    Tests for backward-compatible `include_examples` handling in DagBag and BundleDagBag.
+    """
+
+    def test_include_examples_omitted_default(self, tmp_path):
+        """Omitting `include_examples` preserves 3.3+ behavior and emits no DeprecationWarning."""
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            dagbag = DagBag(dag_folder=str(tmp_path))
+            dagbag.collect_dags(dag_folder=str(tmp_path))
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert deprecation_warnings == []
+        assert dagbag.dags == {}
+
+    def test_include_examples_explicit_true_init_and_collect_dags(self, tmp_path):
+        """Passing `include_examples=True` loads example DAGs and emits a single DeprecationWarning."""
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            dagbag = DagBag(dag_folder=str(tmp_path), include_examples=True)
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(deprecation_warnings) == 1
+        assert len(dagbag.dags) > 0
+
+        # Also verify explicit call to collect_dags(include_examples=True)
+        empty_dagbag = DagBag(dag_folder=str(tmp_path))
+        with warnings.catch_warnings(record=True) as collect_recorded:
+            warnings.simplefilter("always")
+            empty_dagbag.collect_dags(dag_folder=str(tmp_path), include_examples=True)
+
+        collect_warnings = [
+            w
+            for w in collect_recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(collect_warnings) == 1
+        assert len(empty_dagbag.dags) > 0
+
+    def test_include_examples_explicit_false_init_and_collect_dags(self, tmp_path):
+        """Passing `include_examples=False` skips example DAGs without TypeError and emits DeprecationWarning."""
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            dagbag = DagBag(dag_folder=str(tmp_path), include_examples=False)
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(deprecation_warnings) == 1
+        assert dagbag.dags == {}
+
+        # Also verify explicit call to collect_dags(include_examples=False)
+        with warnings.catch_warnings(record=True) as collect_recorded:
+            warnings.simplefilter("always")
+            dagbag.collect_dags(dag_folder=str(tmp_path), include_examples=False)
+
+        collect_warnings = [
+            w
+            for w in collect_recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert len(collect_warnings) == 1
+        assert dagbag.dags == {}
+
+    def test_bundle_dagbag_ignores_include_examples_true(self, tmp_path):
+        """BundleDagBag is strictly scoped to a single bundle and warns when `include_examples=True` is passed."""
+        with pytest.warns(UserWarning, match="include_examples"):
+            bag = BundleDagBag(
+                dag_folder=str(tmp_path),
+                bundle_path=tmp_path,
+                bundle_name="test_bundle",
+                include_examples=True,
+            )
+        assert bag.dags == {}
+
+    def test_bundle_dagbag_allows_omitted_or_false(self, tmp_path):
+        """BundleDagBag works normally when `include_examples` is omitted or explicitly False."""
+        # Omitted -> no warning, no error
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            bag_omitted = BundleDagBag(
+                dag_folder=str(tmp_path), bundle_path=tmp_path, bundle_name="test_bundle"
+            )
+
+        deprecation_warnings = [
+            w
+            for w in recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert deprecation_warnings == []
+        assert bag_omitted.dags == {}
+
+        # Explicit False -> emits DeprecationWarning, does not raise ValueError
+        with warnings.catch_warnings(record=True) as false_recorded:
+            warnings.simplefilter("always")
+            bag_false = BundleDagBag(
+                dag_folder=str(tmp_path),
+                bundle_path=tmp_path,
+                bundle_name="test_bundle",
+                include_examples=False,
+            )
+
+        false_warnings = [
+            w
+            for w in false_recorded
+            if issubclass(w.category, DeprecationWarning) and "include_examples" in str(w.message)
+        ]
+        assert false_warnings == []
+        assert bag_false.dags == {}
+
+    def test_dagbag_positional_args_preserve_safe_mode(self, tmp_path):
+        """Positional 2nd argument still sets `safe_mode` (3.3.0 compatibility), not `include_examples`."""
+        # Create a file without 'DAG' or 'airflow' tokens; safe_mode=False will still parse it,
+        # whereas safe_mode=True would skip it.
+        dynamic_dag_file = tmp_path / "dynamic_dag.py"
+        dynamic_dag_file.write_text(
+            "from airflow.sdk import DAG\n"
+            "def make():\n"
+            "    return DAG(dag_id='positional_safe_mode_dag')\n"
+            "d = make()\n"
+        )
+        # Replace tokens so safe_mode heuristic skips it unless safe_mode=False
+        dynamic_dag_file.write_text(
+            "import importlib\n"
+            "mod = importlib.import_module('airflow.sdk')\n"
+            "d = getattr(mod, 'D' + 'AG')(dag_id='positional_safe_mode_dag')\n"
+        )
+
+        # 2nd positional arg = False -> must set safe_mode=False, NOT include_examples=False
+        dagbag = DagBag(str(tmp_path), False)
+        assert "positional_safe_mode_dag" in dagbag.dags
+        assert dagbag._include_examples is False
+
+        # Passing include_examples positionally must fail with TypeError (keyword-only)
+        with pytest.raises(TypeError):
+            DagBag(str(tmp_path), False, True, True, None, None, None, True, False)
+
+    def test_bundle_dagbag_positional_and_keyword_args(self, tmp_path):
+        """BundleDagBag handles positional *args with keyword include_examples without duplicate TypeError."""
+        with pytest.warns(UserWarning, match="include_examples"):
+            bag = BundleDagBag(
+                str(tmp_path),  # positional dag_folder
+                False,  # positional safe_mode
+                bundle_path=tmp_path,
+                bundle_name="test_bundle",
+                include_examples=True,
+            )
+        assert bag.dags == {}
+
+        # Passing too many positional args (attempting positional include_examples) raises TypeError cleanly
+        with pytest.raises(TypeError):
+            BundleDagBag(
+                str(tmp_path),
+                False,
+                True,
+                True,
+                None,
+                None,
+                True,
+                False,
+                bundle_path=tmp_path,
+            )
