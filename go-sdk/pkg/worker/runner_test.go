@@ -31,11 +31,15 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/apache/airflow/go-sdk/bundle/bundlev1"
 	"github.com/apache/airflow/go-sdk/pkg/api"
 	"github.com/apache/airflow/go-sdk/pkg/api/mocks"
 	"github.com/apache/airflow/go-sdk/pkg/worker"
+	"github.com/apache/airflow/go-sdk/sdk"
 )
 
 const ExecutionAPIServer = "http://localhost:9999/execution"
@@ -216,6 +220,97 @@ func (s *WorkerSuite) TestTaskHeartbeatsWhileRunning() {
 	count := callCount.Load()
 	s.Assert().
 		True(count <= 11 && count >= 9, fmt.Sprintf("Call count of %d was not within the margin of error of 10+/-1", count))
+}
+
+func (s *WorkerSuite) TestTaskContextReceivesTraceContext() {
+	id := uuid.New().String()
+	testWorkload := newTestWorkLoad(id, id[:8])
+	carrier := map[string]any{
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"tracestate":  "vendor=value",
+	}
+	testWorkload.TI.ContextCarrier = &carrier
+
+	var spanContext trace.SpanContext
+	exporter := tracetest.NewInMemoryExporter()
+	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	defer func() { s.Require().NoError(tracerProvider.Shutdown(context.Background())) }()
+	taskTracer := tracerProvider.Tracer("task-test")
+	s.registry.AddDag(testWorkload.TI.DagId).AddTaskWithName(testWorkload.TI.TaskId, func(ctx context.Context) error {
+		spanContext = trace.SpanContextFromContext(ctx)
+		_, span := taskTracer.Start(ctx, "task.child")
+		span.End()
+		return nil
+	})
+
+	s.ExpectTaskRun(id)
+	s.ExpectTaskState(id, api.TerminalTIStateSuccess)
+
+	err := s.worker.ExecuteTaskWorkload(context.Background(), testWorkload)
+	s.Require().NoError(err)
+	s.True(spanContext.IsValid())
+	s.True(spanContext.IsRemote())
+	s.Equal("4bf92f3577b34da6a3ce929d0e0e4736", spanContext.TraceID().String())
+	s.Equal("00f067aa0ba902b7", spanContext.SpanID().String())
+	s.Equal("vendor=value", spanContext.TraceState().String())
+
+	spans := exporter.GetSpans()
+	s.Require().Len(spans, 1)
+	s.Equal(spanContext.TraceID(), spans[0].SpanContext.TraceID())
+	s.Equal(spanContext.SpanID(), spans[0].Parent.SpanID())
+}
+
+func (s *WorkerSuite) TestTIRunContextReceivesTraceContext() {
+	id := uuid.New().String()
+	testWorkload := newTestWorkLoad(id, id[:8])
+	carrier := map[string]any{
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	}
+	testWorkload.TI.ContextCarrier = &carrier
+
+	var spanContext trace.SpanContext
+	s.registry.AddDag(testWorkload.TI.DagId).AddTaskWithName(testWorkload.TI.TaskId, func(ctx sdk.TIRunContext) error {
+		spanContext = trace.SpanContextFromContext(ctx)
+		return nil
+	})
+
+	s.ExpectTaskRun(id)
+	s.ExpectTaskState(id, api.TerminalTIStateSuccess)
+
+	err := s.worker.ExecuteTaskWorkload(context.Background(), testWorkload)
+	s.Require().NoError(err)
+	s.True(spanContext.IsValid())
+	s.True(spanContext.IsRemote())
+	s.Equal("4bf92f3577b34da6a3ce929d0e0e4736", spanContext.TraceID().String())
+	s.Equal("00f067aa0ba902b7", spanContext.SpanID().String())
+}
+
+func (s *WorkerSuite) TestTaskExecutesWithoutTraceContextCarrier() {
+	testCases := map[string]*map[string]any{
+		"missing carrier": nil,
+		"empty carrier":   {},
+	}
+
+	for name, carrier := range testCases {
+		s.Run(name, func() {
+			id := uuid.New().String()
+			testWorkload := newTestWorkLoad(id, id[:8])
+			testWorkload.TI.ContextCarrier = carrier
+
+			var spanContext trace.SpanContext
+			s.registry.AddDag(testWorkload.TI.DagId).AddTaskWithName(testWorkload.TI.TaskId, func(ctx context.Context) error {
+				spanContext = trace.SpanContextFromContext(ctx)
+				return nil
+			})
+
+			s.ExpectTaskRun(id)
+			s.ExpectTaskState(id, api.TerminalTIStateSuccess)
+
+			err := s.worker.ExecuteTaskWorkload(context.Background(), testWorkload)
+			s.Require().NoError(err)
+			s.False(spanContext.IsValid())
+		})
+	}
 }
 
 func (s *WorkerSuite) TestTaskHeartbeatErrorStopsTaskAndLogs() {
