@@ -3531,6 +3531,39 @@ class TestDagFileProcessorManager:
 class TestMultiTeamMetrics:
     """Tests for team_name tag on dag processing metrics in multi-team mode."""
 
+    @pytest.mark.parametrize("multi_team", [False, True], ids=["without_team", "with_team"])
+    @mock.patch.object(DagFileProcessorManager, "handle_parsing_result", autospec=True)
+    @mock.patch("airflow.dag_processing.manager.stats.decr", autospec=True)
+    def test_collect_results_decrements_once_per_finished_process(self, mock_decr, mock_handle, multi_team):
+        manager = DagFileProcessorManager(max_runs=1)
+        manager._multi_team = multi_team
+        manager._bundle_name_to_team_name["testing"] = "analytics"
+        finished, running = _get_file_infos(["sales/orders.py", "running.py"])
+        unassigned = DagFileInfo(
+            bundle_name="shared", rel_path=Path("inventory.py"), bundle_path=TEST_DAGS_FOLDER
+        )
+        manager._bundle_name_to_team_name["shared"] = None
+        manager._processors = {
+            finished: MagicMock(spec=DagFileProcessorProcess, is_ready=True),
+            running: MagicMock(spec=DagFileProcessorProcess, is_ready=False),
+            unassigned: MagicMock(spec=DagFileProcessorProcess, is_ready=True),
+        }
+
+        manager._collect_results()
+        manager._collect_results()
+
+        tags = {"file_path": "sales_orders.py", "action": "finish"}
+        if multi_team:
+            tags["team_name"] = "analytics"
+        assert mock_decr.call_count == 2
+        mock_decr.assert_has_calls(
+            [
+                mock.call("dag_processing.processes", tags=tags),
+                mock.call("dag_processing.processes", tags={"file_path": "inventory.py", "action": "finish"}),
+            ],
+            any_order=True,
+        )
+
     def mock_processor(self, start_time: float | None = None) -> DagFileProcessorProcess:
         proc = MagicMock()
         proc.wait.return_value = 0

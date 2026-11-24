@@ -1366,6 +1366,16 @@ class DagFileProcessorManager(LoggingMixin):
         for file in finished:
             processor = self._processors.pop(file)
             processor.close()
+            stats.decr(
+                "dag_processing.processes",
+                tags=prune_dict(
+                    {
+                        "file_path": file.normalized_file_path_for_stats,
+                        "action": "finish",
+                        "team_name": self._get_team_name(file.bundle_name),
+                    }
+                ),
+            )
 
     def _get_log_dir(self) -> str:
         return os.path.join(self.base_log_dir, timezone.utcnow().strftime("%Y-%m-%d"))
