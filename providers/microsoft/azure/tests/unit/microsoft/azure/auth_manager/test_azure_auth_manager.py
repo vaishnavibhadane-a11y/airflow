@@ -20,7 +20,12 @@ import json
 
 import pytest
 
-from airflow.exceptions import AirflowConfigException
+from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
+
+if not AIRFLOW_V_3_0_PLUS:
+    pytest.skip("Azure auth manager is only compatible with Airflow >= 3.0.0", allow_module_level=True)
+
+from airflow.providers.common.compat.sdk import AirflowConfigException
 from airflow.providers.microsoft.azure.auth_manager.azure_auth_manager import AzureAuthManager
 from airflow.providers.microsoft.azure.auth_manager.constants import (
     CONF_CLIENT_ID_KEY,

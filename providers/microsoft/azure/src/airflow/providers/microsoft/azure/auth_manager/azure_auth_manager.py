@@ -20,8 +20,11 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from airflow.api_fastapi.auth.managers.base_auth_manager import BaseAuthManager, ResourceMethod
-from airflow.configuration import conf
-from airflow.exceptions import AirflowConfigException
+from airflow.providers.common.compat.sdk import (
+    AirflowConfigException,
+    AirflowOptionalProviderFeatureException,
+    conf,
+)
 from airflow.providers.microsoft.azure.auth_manager.constants import (
     CONF_CLIENT_ID_KEY,
     CONF_CLIENT_SECRET_KEY,
@@ -33,6 +36,7 @@ from airflow.providers.microsoft.azure.auth_manager.constants import (
 )
 from airflow.providers.microsoft.azure.auth_manager.resources import AzureResource
 from airflow.providers.microsoft.azure.auth_manager.user import AzureAuthManagerUser
+from airflow.providers.microsoft.azure.version_compat import AIRFLOW_V_3_0_PLUS
 
 if TYPE_CHECKING:
     from airflow.api_fastapi.common.types import MenuItem
@@ -70,6 +74,10 @@ class AzureAuthManager(BaseAuthManager):
 
     def __init__(self):
         super().__init__()
+        if not AIRFLOW_V_3_0_PLUS:
+            raise AirflowOptionalProviderFeatureException(
+                "Azure auth manager is only compatible with Airflow versions >= 3.0.0"
+            )
 
         self.tenant_id = conf.get(CONF_SECTION_NAME, CONF_TENANT_ID_KEY)
         self.client_id = conf.get(CONF_SECTION_NAME, CONF_CLIENT_ID_KEY)
@@ -96,11 +104,8 @@ class AzureAuthManager(BaseAuthManager):
         )
 
     def get_url_login(self, **kwargs)->str:
-        #to be implemented in Part B (A2-1127, authentication lifecycle)
+        #To be implemented in Part B (A2-1127, authentication lifecycle)
         raise NotImplementedError ("Login is implemented in AzureAuthManager Part B")
-
-    def get_url_logout(self):
-        return (f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/logout")
 
     def _is_authorized(
             self,

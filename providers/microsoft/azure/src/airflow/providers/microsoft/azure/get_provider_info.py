@@ -906,6 +906,9 @@ def get_provider_info():
             "airflow.providers.microsoft.azure.operators.synapse.AzureSynapsePipelineRunLink",
             "airflow.providers.microsoft.azure.operators.powerbi.PowerBILink",
         ],
+        "auth-managers": [
+            "airflow.providers.microsoft.azure.auth_manager.azure_auth_manager.AzureAuthManager"
+        ],
         "config": {
             "azure_remote_logging": {
                 "description": "Configuration that needs to be set for enable remote logging in Azure Blob Storage\n",
@@ -916,8 +919,63 @@ def get_provider_info():
                         "type": "string",
                         "example": None,
                         "default": "airflow-logs",
-                    }
+                    },
+                    "remote_wasb_log_write_mode": {
+                        "description": "Write mode for WASB remote task logs. Options are ``block_blob`` (default, rewrites the full log)\nor ``append_blob`` (appends only new segments using Azure Append Blobs).\n",
+                        "version_added": None,
+                        "type": "string",
+                        "example": "append_blob",
+                        "default": "block_blob",
+                    },
                 },
-            }
+            },
+            "azure_auth_manager": {
+                "description": "This section contains settings for the Azure (Microsoft Entra ID) auth manager integration.",
+                "options": {
+                    "tenant_id": {
+                        "description": "Microsoft Entra ID tenant id used to authenticate users.\n",
+                        "type": "string",
+                        "version_added": "13.6.0",
+                        "example": None,
+                        "default": None,
+                    },
+                    "client_id": {
+                        "description": "Application (client) id of the Entra ID app registration configured for Airflow.\n",
+                        "type": "string",
+                        "version_added": "13.6.0",
+                        "example": None,
+                        "default": None,
+                    },
+                    "client_secret": {
+                        "description": "Client secret of the Entra ID app registration configured for Airflow.\n",
+                        "type": "string",
+                        "sensitive": True,
+                        "version_added": "13.6.0",
+                        "example": None,
+                        "default": None,
+                    },
+                    "group_role_mapping": {
+                        "description": "JSON object mapping an Entra ID app role or group id to an Airflow role. Roles in the\n``roles`` claim are checked first, ``groups`` is the fallback.\n",
+                        "type": "string",
+                        "version_added": "13.6.0",
+                        "example": '{"<group-object-id}":"Admin"}',
+                        "default": "{{}}",
+                    },
+                    "role_permission_mapping": {
+                        "description": "JSON object mapping an Airflow role to the methods it may use on each resource type.\nPermissions from all of a user's roles are combined.\n",
+                        "type": "string",
+                        "version_added": "13.6.0",
+                        "example": '{"Admin":{"Dag":["GET","POST","PUT","DELETE"], "Pool":["GET"]}}',
+                        "default": "{{}}",
+                    },
+                    "group_team_mapping": {
+                        "description": "JSON object mapping an Entra ID group id to an Airflow team name (multi-team mode).\n",
+                        "type": "string",
+                        "version_added": "13.6.0",
+                        "example": '{"<group-object-id>": "team-a"}',
+                        "default": "{{}}",
+                    },
+                },
+            },
         },
     }
