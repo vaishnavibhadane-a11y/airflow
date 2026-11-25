@@ -39,6 +39,7 @@ import time_machine
 from sqlalchemy import Delete, delete, func, inspect, select, update
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import joinedload
+from sqlalchemy.exc import OperationalError
 
 from airflow import settings
 from airflow._shared.module_loading import qualname
@@ -69,7 +70,7 @@ from airflow.models.asset import (
     PartitionedAssetKeyLog,
 )
 from airflow.models.backfill import Backfill, BackfillDagRun, ReprocessBehavior, _create_backfill
-from airflow.models.callback import Callback, ExecutorCallback
+from airflow.models.callback import Callback, ExecutorCallback, CallbackKey
 from airflow.models.connection_test import (
     ConnectionTestKey,
     ConnectionTestRequest,
@@ -1014,6 +1015,171 @@ class TestSchedulerJob:
                 "task_id": "dummy_task",
             },
         )
+
+    @staticmethod
+    def _create_executor_callback(dag_maker, session, state=CallbackState.QUEUED):
+        """Create and commit an ExecutorCallback attached to a new Dag Run."""
+        
+        def test_callback():
+            pass
+
+        with dag_maker(dag_id="test_callback_commit_failure"):
+            pass
+        dag_run = dag_maker.create_dagrun()
+
+        callback = Deadline(
+            deadline_time=timezone.utcnow(),
+            callback=SyncCallback(test_callback),
+            dagrun_id=dag_run.id,
+            deadline_alert_id=None,
+        ).callback
+        callback.state = state
+        callback.data["dag_run_id"] = dag_run.id
+        callback.data["dag_id"] = dag_run.dag_id
+        session.add(callback)
+        session.commit()
+        return callback.id
+
+    @staticmethod
+    def _failing_apply(fail_times: int):
+        """
+        Wrap _apply_callback_events so it writes the update and then raises OperationalError.
+
+        Writing first means the test checks a real rollback, not just a call that never ran.
+        """
+        original = SchedulerJobRunner._apply_callback_events
+        calls = {"n": 0}
+
+        def _apply(callback_events, session):
+            calls["n"] += 1
+            original(callback_events, session)
+            session.flush()
+            if calls["n"] <= fail_times:
+                raise OperationalError("UPDATE callback", {}, Exception("injected transient error"))
+
+        return _apply, calls
+
+    @mock.patch("tenacity.nap.time.sleep")
+    def test_executor_callback_event_kept_in_buffer_when_commit_fails(
+        self, _sleep, dag_maker, session
+    ):
+        """A callback event whose commit keeps failing stays in the buffer; nothing is lost."""
+        callback_id = self._create_executor_callback(dag_maker, session)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        key = CallbackKey(str(callback_id))
+        executor.event_buffer[key] = CallbackState.SUCCESS, None
+
+        failing_apply, calls = self._failing_apply(fail_times=100)
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events", side_effect=failing_apply):
+            committed = self.job_runner._process_executor_callback_events(executor)
+
+        assert committed is False
+        assert calls["n"] > 1, "transient DB errors should be retried"
+
+        assert executor.event_buffer[key] == (CallbackState.SUCCESS, None)
+
+        session.expire_all()
+        assert session.get(ExecutorCallback, callback_id).state == CallbackState.QUEUED
+
+    @mock.patch("tenacity.nap.time.sleep")
+    def test_executor_callback_event_committed_after_transient_failure(self, _sleep, dag_maker, session):
+        """A transient failure is retried in the same loop, and the event is removed only after commit."""
+        callback_id = self._create_executor_callback(dag_maker, session)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[CallbackKey(str(callback_id))] = CallbackState.SUCCESS, None
+
+        failing_apply, calls = self._failing_apply(fail_times=1)
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events", side_effect=failing_apply):
+            committed = self.job_runner._process_executor_callback_events(executor)
+
+        assert committed is True
+        assert calls["n"] == 2
+        assert executor.event_buffer == {}
+        session.expire_all()
+        assert session.get(ExecutorCallback, callback_id).state == CallbackState.SUCCESS
+
+    @mock.patch("tenacity.nap.time.sleep")
+    def test_executor_callback_event_recovers_on_next_loop(self, _sleep, dag_maker, session):
+        """Regression test: after retries run out, the next loop still completes the callback."""
+        callback_id = self._create_executor_callback(dag_maker, session)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[CallbackKey(str(callback_id))] = CallbackState.SUCCESS, None
+
+        # Loop 1: the DB is down for every retry.
+        failing_apply, _ = self._failing_apply(fail_times=100)
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events", side_effect=failing_apply):
+            assert self.job_runner._process_executor_callback_events(executor) is False
+
+        # Loop 2: the DB is healthy again.
+        assert self.job_runner._process_executor_callback_events(executor) is True
+
+        assert executor.event_buffer == {}
+        session.expire_all()
+        assert session.get(ExecutorCallback, callback_id).state == CallbackState.SUCCESS
+
+    def test_executor_callback_failed_event_records_output(self, dag_maker, session):
+        """A FAILED callback event stores its state and the executor's error info."""
+        callback_id = self._create_executor_callback(dag_maker, session, state=CallbackState.RUNNING)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[CallbackKey(str(callback_id))] = CallbackState.FAILED, "worker died"
+
+        assert self.job_runner._process_executor_callback_events(executor) is True
+
+        session.expire_all()
+        stored = session.get(ExecutorCallback, callback_id)
+        assert stored.state == CallbackState.FAILED
+        assert stored.output == "worker died"
+
+    def test_process_executor_callback_events_ignores_task_events(self, dag_maker, session):
+        """"Only callback events are handled; task events are left for process_executor_events."""
+        with dag_maker(dag_id="test_callback_lane_ignores_tasks"):
+            EmptyOperator(task_id="t")
+        ti = dag_maker.create_dagrun().get_task_instance("t")
+
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[ti.key] = TaskInstanceState.SUCCESS, None
+
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events") as apply_mock:
+            assert self.job_runner._process_executor_callback_events(executor) is True
+
+        apply_mock.assert_not_called()
+        assert ti.key in executor.event_buffer
+
+    def test_scheduler_loop_skips_task_events_when_callback_commit_fails(self):
+        """
+        If the callback lane can't commit, the loop doesn't drain task events
+        and doesn't exit; both are retried on the next loop.
+        """
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), num_runs=1, executors=[executor])
+
+        with (
+            mock.patch.object(self.job_runner, "_process_executor_callback_events", return_value=False),
+            mock.patch.object(self.job_runner, "_process_executor_events") as process_events,
+            mock.patch.object(self.job_runner, "_do_scheduling", return_value=0),
+        ):
+            self.job_runner._run_scheduler_loop()
+        
+        process_events.assert_not_called()
+
+    def test_scheduler_loop_processes_task_events_when_callback_commit_succeeds(self):
+        """Normal path: once callbacks commit, task events are processed as before."""
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), num_runs=1, executors=[executor])
+
+        with (
+            mock.patch.object(self.job_runner, "_process_executor_callback_events", return_value=True),
+            mock.patch.object(self.job_runner, "_process_executor_events", return_value=0) as process_events,
+            mock.patch.object(self.job_runner, "_do_scheduling", return_value=0),
+        ):
+            self.job_runner._run_scheduler_loop()
+        
+        process_events.assert_called_once()
 
     def test_process_executor_events_drains_connection_test_events(self, dag_maker, session):
         """Connection-test events in the event_buffer are drained without being treated as callbacks."""
