@@ -38,8 +38,8 @@ import pytest
 import time_machine
 from sqlalchemy import Delete, delete, func, inspect, select, update
 from sqlalchemy.dialects import mysql
-from sqlalchemy.orm import joinedload
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import joinedload
 
 from airflow import settings
 from airflow._shared.module_loading import qualname
@@ -70,7 +70,7 @@ from airflow.models.asset import (
     PartitionedAssetKeyLog,
 )
 from airflow.models.backfill import Backfill, BackfillDagRun, ReprocessBehavior, _create_backfill
-from airflow.models.callback import Callback, ExecutorCallback, CallbackKey
+from airflow.models.callback import Callback, CallbackKey, ExecutorCallback
 from airflow.models.connection_test import (
     ConnectionTestKey,
     ConnectionTestRequest,
@@ -1019,7 +1019,7 @@ class TestSchedulerJob:
     @staticmethod
     def _create_executor_callback(dag_maker, session, state=CallbackState.QUEUED):
         """Create and commit an ExecutorCallback attached to a new Dag Run."""
-        
+
         def test_callback():
             pass
 
@@ -1060,9 +1060,7 @@ class TestSchedulerJob:
         return _apply, calls
 
     @mock.patch("tenacity.nap.time.sleep")
-    def test_executor_callback_event_kept_in_buffer_when_commit_fails(
-        self, _sleep, dag_maker, session
-    ):
+    def test_executor_callback_event_kept_in_buffer_when_commit_fails(self, _sleep, dag_maker, session):
         """A callback event whose commit keeps failing stays in the buffer; nothing is lost."""
         callback_id = self._create_executor_callback(dag_maker, session)
         executor = MockExecutor(do_update=False)
@@ -1135,7 +1133,7 @@ class TestSchedulerJob:
         assert stored.output == "worker died"
 
     def test_process_executor_callback_events_ignores_task_events(self, dag_maker, session):
-        """"Only callback events are handled; task events are left for process_executor_events."""
+        """ "Only callback events are handled; task events are left for process_executor_events."""
         with dag_maker(dag_id="test_callback_lane_ignores_tasks"):
             EmptyOperator(task_id="t")
         ti = dag_maker.create_dagrun().get_task_instance("t")
@@ -1164,7 +1162,7 @@ class TestSchedulerJob:
             mock.patch.object(self.job_runner, "_do_scheduling", return_value=0),
         ):
             self.job_runner._run_scheduler_loop()
-        
+
         process_events.assert_not_called()
 
     def test_scheduler_loop_processes_task_events_when_callback_commit_succeeds(self):
@@ -1178,7 +1176,7 @@ class TestSchedulerJob:
             mock.patch.object(self.job_runner, "_do_scheduling", return_value=0),
         ):
             self.job_runner._run_scheduler_loop()
-        
+
         process_events.assert_called_once()
 
     def test_process_executor_events_drains_connection_test_events(self, dag_maker, session):
