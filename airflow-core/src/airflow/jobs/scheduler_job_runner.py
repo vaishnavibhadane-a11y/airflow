@@ -156,6 +156,13 @@ DM = DagModel
 TASK_STUCK_IN_QUEUED_RESCHEDULE_EVENT = "stuck in queued reschedule"
 """:meta private:"""
 
+EXECUTOR_CALLBACK_EVENT_STATES = (CallbackState.RUNNING, CallbackState.FAILED, CallbackState.SUCCESS)
+"""
+Callback states reported by executors that the scheduler writes to the Callback row.
+
+:meta private:
+"""
+
 SCHEDULER_DAG_CACHE_SIZE = 512
 """
 Max deserialized Dag versions the scheduler keeps in memory.
@@ -1301,6 +1308,90 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             session=session,
         )
 
+    def _process_executor_callback_events(self, executor: BaseExecutor) -> bool:
+        """
+        Commit executor callback events before removing them from the event buffer.
+
+        Callback events are read from the buffer without removing them, written in their
+        own transaction (retried on transient DB errors), and removed only after that
+        transaction commits. If the retries run out, the events stay in the buffer and
+        are retried on the next scheduler loop.
+
+        Callbacks get their own transaction because, unlike task instances, nothing else
+        moves a Callback row out of QUEUED/RUNNING: a lost event would leave the row stuck
+        permanently.
+
+        :param executor: The executor whose callback events should be processed
+        :return: True if all callback events were committed (or there were none),
+            False if the commit failed after all retries.
+        """
+        pending: dict[CallbackKey, tuple[Any, Any]] = {
+            key: value
+            for key, value in executor.event_buffer.items()
+            if isinstance(key, CallbackKey) and value[0] in EXECUTOR_CALLBACK_EVENT_STATES
+        }
+        if not pending:
+            return True
+
+        try:
+            for attempt in run_with_db_retries(logger=self.log):
+                with attempt, create_session() as session:
+                    self._apply_callback_events(pending, session)
+        except DBAPIError:
+            self.log.warning(
+                "Could not commit %d executor callback event(s) for %s after %d attempts; "
+                "keeping them in the event buffer to retry on the next scheduler loop",
+                len(pending),
+                executor,
+                MAX_DB_RETRIES,
+                exc_info=True,
+            )
+            stats.incr("scheduler.executor_callback_events.commit_failed")
+            return False
+
+        # Committed: now it is safe to remove them from the buffer.
+        for key in pending:
+            executor.event_buffer.pop(key, None)
+        return True
+
+    @classmethod
+    def _apply_callback_events(
+        cls,
+        callback_events: dict[CallbackKey, tuple[Any, Any]],
+        session: Session,
+    ) -> None:
+        """
+        Write executor callback events to the Callback rows in ``session``.
+
+        Does not commit. Replaying the same events is safe: each one is a plain
+        state assignment with no side effects, so a retried transaction cannot
+        do anything twice.
+
+        :param callback_events: Mapping of callback key to ``(state, info)``
+        :param session: Database session to write the updates to
+        """
+        for callback_id, (state, info) in callback_events.items():
+            callback = session.get(Callback, UUID(str(callback_id)))
+            if not callback:
+                # Only possible if the callback was deleted mid-execution
+                # (e.g. cascade delete from DagRun deletion).
+                cls.logger().warning(
+                    "Callback %s not found in database (may have been cascade deleted)", callback_id
+                )
+                continue
+
+            if state == CallbackState.RUNNING:
+                callback.state = CallbackState.RUNNING
+                cls.logger().info("Callback %s is currently running", callback_id)
+            elif state == CallbackState.SUCCESS:
+                callback.state = CallbackState.SUCCESS
+                cls.logger().info("Callback %s completed successfully", callback_id)
+            elif state == CallbackState.FAILED:
+                callback.state = CallbackState.FAILED
+                callback.output = str(info) if info else "Execution failed"
+                cls.logger().error("Callback %s failed: %s", callback_id, callback.output)
+            session.add(callback)
+
     @classmethod
     def process_executor_events(
         cls, executor: BaseExecutor, job_id: int | None, scheduler_dag_bag: DBDagBag, session: Session
@@ -1367,34 +1458,19 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 cls.logger().debug("Draining executor event with state %s for connection test %s", state, key)
             elif isinstance(key, CallbackKey):
                 cls.logger().info("Received executor event with state %s for callback %s", state, key)
-                if state in (CallbackState.RUNNING, CallbackState.FAILED, CallbackState.SUCCESS):
+                if state in EXECUTOR_CALLBACK_EVENT_STATES:
                     callback_keys_with_events.append(key)
             else:
                 cls.logger().error("Unknown workload key type in event buffer: %r", key)
 
-        # Handle callback state events
-        for callback_id in callback_keys_with_events:
-            state, info = event_buffer.pop(callback_id)
-            callback = session.get(Callback, UUID(str(callback_id)))
-            if not callback:
-                # This should not normally happen - we just received an event for this callback.
-                # Only possible if callback was deleted mid-execution (e.g., cascade delete from DagRun deletion).
-                cls.logger().warning(
-                    "Callback %s not found in database (may have been cascade deleted)", callback_id
-                )
-                continue
-
-            if state == CallbackState.RUNNING:
-                callback.state = CallbackState.RUNNING
-                cls.logger().info("Callback %s is currently running", callback_id)
-            elif state == CallbackState.SUCCESS:
-                callback.state = CallbackState.SUCCESS
-                cls.logger().info("Callback %s completed successfully", callback_id)
-            elif state == CallbackState.FAILED:
-                callback.state = CallbackState.FAILED
-                callback.output = str(info) if info else "Execution failed"
-                cls.logger().error("Callback %s failed: %s", callback_id, callback.output)
-            session.add(callback)
+        # Handle callback state events. In the scheduler loop these have normally been
+        # committed and removed already by _process_executor_callback_events, so this
+        # only runs for callers like dag.test() that call process_executor_events directly.
+        if callback_keys_with_events:
+            cls._apply_callback_events(
+                {key: event_buffer.pop(key) for key in callback_keys_with_events},
+                session,
+            )
 
         # Return if no finished tasks
         if not tis_with_right_state:
@@ -1841,12 +1917,24 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ):
                         executor.heartbeat()
 
-                with create_session() as session:
-                    num_finished_events = 0
-                    for executor in self.executors:
-                        num_finished_events += self._process_executor_events(
-                            executor=executor, session=session
-                        )
+                # Commit callback events first, in their own transaction, and remove
+                # them only after the commit succeeds (see _process_executor_callback_events).
+                callback_events_committed = True
+                for executor in self.executors:
+                    if not self._process_executor_callback_events(executor):
+                        callback_events_committed = False
+
+                num_finished_events = 0
+                if callback_events_committed:
+                    with create_session() as session:
+                        for executor in self.executors:
+                            num_finished_events += self._process_executor_events(
+                                executor=executor, session=session
+                            )
+                else:
+                    # The DB is failing. Leave task events in the buffer too, so nothing is
+                    # drained this loop; both kinds are retried on the next loop.
+                    self.log.warning("Skipping executor task-event processing this loop")
 
                 for executor in self.executors:
                     try:
@@ -2791,9 +2879,6 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     dag_run.bundle_version,
                 )
                 dag_run.set_state(DagRunState.FAILED)
-                
-               
-            dag = dag_run.dag = cached_get_dag(dag_run)
 
         # cache saves time during scheduling of many dag_runs for same dag
         cached_get_dag: Callable[[DagRun], SerializedDAG | None] = lru_cache()(
@@ -2908,10 +2993,12 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             )
             for task_instance in unfinished_task_instances:
                 # Check if call_on_kill_on_dagrun_timeout is enabled on DAG or Task
-                task_obj = dag.get_task(task_instance.task_id) if dag.has_task(task_instance.task_id) else None
-                should_call_on_kill = getattr(
-                    dag, "call_on_kill_on_dagrun_timeout", True
-                ) or getattr(task_obj, "call_on_kill_on_dagrun_timeout", False)
+                task_obj = (
+                    dag.get_task(task_instance.task_id) if dag.has_task(task_instance.task_id) else None
+                )
+                should_call_on_kill = getattr(dag, "call_on_kill_on_dagrun_timeout", True) or getattr(
+                    task_obj, "call_on_kill_on_dagrun_timeout", False
+                )
 
                 if should_call_on_kill and task_instance.state == TaskInstanceState.RUNNING:
                     task_instance.state = TaskInstanceState.FAILED
