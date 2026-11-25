@@ -364,5 +364,18 @@ class HttpEventTrigger(HttpTrigger, BaseEventTrigger):
         response_check = await self._import_from_response_check_path()
         if not inspect.iscoroutinefunction(response_check):
             raise AirflowException("The response_check callable is not asynchronous.")
-        check = await response_check(response)
+
+        asset_state_store = getattr(self, "asset_state_store", None)
+        signature = inspect.signature(response_check)
+
+        accepts_kwargs = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in signature.parameters.values()
+        )
+
+        if "asset_state_store" in signature.parameters or accepts_kwargs:
+            check = await response_check(response, asset_state_store=asset_state_store)
+        else:
+            check = await response_check(response)
+
         return check

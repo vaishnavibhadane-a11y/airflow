@@ -306,3 +306,67 @@ class TestHttpEventTrigger:
         assert kwargs["data"] == TEST_DATA
         assert kwargs["json"] is None
         assert kwargs["params"] is None
+
+    @pytest.mark.asyncio
+    async def test_run_response_check_passes_asset_state_store(self, event_trigger):
+        """Verify that asset_state_store is passed to the response_check callable."""
+        response = mock.Mock()
+
+        async def response_check(response, asset_state_store):
+            assert asset_state_store is event_trigger.asset_state_store
+            return True
+        
+        event_trigger._import_from_response_check_path = mock.AsyncMock(
+            return_value=response_check
+        )
+        result = await event_trigger._run_response_check(response)
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_run_response_check_without_asset_state_store(self, event_trigger):
+        """Verify that response_check callables accepting only response still work."""
+        response = mock.Mock()
+
+        async def response_check(response):
+            return True
+        
+        event_trigger._import_from_response_check_path = mock.AsyncMock(
+            return_value=response_check
+        )
+        result = await event_trigger._run_response_check(response)
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_run_response_check_without_asset_state_store_attribute(self, event_trigger):
+        """Verify that response_check works when asset_state_store is not available."""
+        response = mock.Mock()
+
+        async def response_check(response, asset_state_store):
+            assert asset_state_store is None
+            return True
+
+        event_trigger._import_from_response_check_path = mock.AsyncMock(
+            return_value=response_check
+        )
+        del event_trigger.asset_state_store
+
+        result = await event_trigger._run_response_check(response)
+
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_run_response_check_with_kwargs(self, event_trigger):
+        """Verify that asset_state_store is passed to response_check through **kwargs."""
+        response = mock.Mock()
+
+        async def response_check(response, **kwargs):
+            assert kwargs["asset_state_store"] is event_trigger.asset_state_store
+            return True
+
+        event_trigger._import_from_response_check_path = mock.AsyncMock(
+            return_value=response_check
+        )
+
+        result = await event_trigger._run_response_check(response)
+
+        assert result is True
