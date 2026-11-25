@@ -20,7 +20,8 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response, status
+from cadwyn import VersionedAPIRouter
+from fastapi import Body, Depends, HTTPException, Path, Query, Request, Response, status
 from pydantic import JsonValue
 from sqlalchemy import delete
 from sqlalchemy.sql.selectable import Select
@@ -105,7 +106,7 @@ def has_xcom_access(
     )
 
 
-router = APIRouter(
+router = VersionedAPIRouter(
     responses={
         status.HTTP_401_UNAUTHORIZED: {"description": "Unauthorized"},
         status.HTTP_403_FORBIDDEN: {"description": "Task does not have access to the XCom"},
@@ -358,6 +359,48 @@ def get_xcom(
         )
 
     return XComResponse(key=key, value=(result[0] if isinstance(result, tuple) else result).value)
+
+
+@router.only_exists_in_older_versions
+@router.post(
+    "/{dag_id}/{run_id}/{task_id}/{key:path}",
+    status_code=status.HTTP_201_CREATED,
+)
+def set_xcom_compat(
+    dag_id: str,
+    run_id: str,
+    task_id: str,
+    key: Annotated[str, Path(min_length=1)],
+    session: SessionDep,
+    token=CurrentTIToken,
+    value: Annotated[
+        JsonValue,
+        Body(
+            description="A JSON-formatted string representing the value to set for the XCom.",
+            openapi_examples={
+                "simple_value": {
+                    "summary": "Simple value",
+                    "value": '"value1"',
+                },
+                "dict_value": {
+                    "summary": "Dictionary value",
+                    "value": '{"key2": "value2"}',
+                },
+                "list_value": {
+                    "summary": "List value",
+                    "value": '["value1"]',
+                },
+            },
+        ),
+    ] = None,
+    map_index: Annotated[int, Query()] = -1,
+    dag_result: Annotated[bool, Query(description="Whether this XCom is a dag result")] = False,
+    mapped_length: Annotated[
+        int | None, Query(description="Number of mapped tasks this value expands into")
+    ] = None,
+):
+    """Compatibility endpoint for older Task SDK clients."""
+    return set_xcom(key, session, token, value, map_index, dag_result, mapped_length)
 
 
 @router.post(

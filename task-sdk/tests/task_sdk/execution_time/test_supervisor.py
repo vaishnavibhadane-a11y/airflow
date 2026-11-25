@@ -1974,9 +1974,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 None,
@@ -1998,9 +1995,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 2,
@@ -2023,9 +2017,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 2,
@@ -2047,9 +2038,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 None,

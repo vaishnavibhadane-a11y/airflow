@@ -52,9 +52,11 @@ from airflow.api_fastapi.execution_api.versions.v2026_06_30 import (
     AddTeamNameField,
     AddVariableKeysEndpoint,
 )
+from airflow.api_fastapi.execution_api.versions.v2026_11_23 import RemoveTaskIdentifiersFromXComPostEndpoint
 
 bundle = VersionBundle(
     HeadVersion(),
+    Version("2026-11-23", RemoveTaskIdentifiersFromXComPostEndpoint),
     Version(
         "2026-06-30",
         AddVariableKeysEndpoint,

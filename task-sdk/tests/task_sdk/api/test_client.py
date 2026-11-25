@@ -1145,9 +1145,6 @@ class TestXCOMOperations:
 
         client = make_client(transport=httpx.MockTransport(handle_request))
         result = client.xcoms.set(
-            dag_id="dag_id",
-            run_id="run_id",
-            task_id="task_id",
             key="key",
             value=values,
         )
@@ -1166,9 +1163,6 @@ class TestXCOMOperations:
 
         client = make_client(transport=httpx.MockTransport(handle_request))
         result = client.xcoms.set(
-            dag_id="dag_id",
-            run_id="run_id",
-            task_id="task_id",
             key="key",
             value="value1",
             map_index=2,
@@ -1192,9 +1186,6 @@ class TestXCOMOperations:
 
         client = make_client(transport=httpx.MockTransport(handle_request))
         result = client.xcoms.set(
-            dag_id="dag_id",
-            run_id="run_id",
-            task_id="task_id",
             key="key",
             value="value1",
             map_index=2,

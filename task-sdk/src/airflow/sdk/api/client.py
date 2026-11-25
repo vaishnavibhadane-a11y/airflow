@@ -617,9 +617,6 @@ class XComOperations:
 
     def set(
         self,
-        dag_id: str,
-        run_id: str,
-        task_id: str,
         key: str,
         value,
         map_index: int | None = None,
