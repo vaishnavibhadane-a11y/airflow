@@ -7,6 +7,18 @@ from airflow.providers.google.cloud.triggers.dataflow import DataflowJobStatusTr
 TEST_PROJECT_ID = "test-project"
 TEST_LOCATION = "us-central1"
 
+class AsyncPager:
+    def __init__(self, items):
+        self.items = items
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.items:
+            raise StopAsyncIteration
+        return self.items.pop(0)
+
 
 class TestDataflowJobStatusTriggerJobName:
 
@@ -33,7 +45,7 @@ class TestDataflowJobStatusTriggerJobName:
             mock.patch.object(
                 trigger.async_hook,
                 "list_jobs",
-                new=mock.AsyncMock(return_value=[mock_job]),
+                new=mock.AsyncMock(return_value=AsyncPager([mock_job])),
             ) as list_jobs_mock,
             mock.patch.object(
                 trigger.async_hook,
@@ -66,7 +78,9 @@ class TestDataflowJobStatusTriggerJobName:
             location=TEST_LOCATION,
         )
 
-        trigger.async_hook.list_jobs = mock.AsyncMock(return_value=[])
+        trigger.async_hook.list_jobs = mock.AsyncMock(
+            return_value=AsyncPager([])
+        )
         trigger.async_hook.get_job_status = mock.AsyncMock()
 
         with mock.patch("asyncio.sleep", side_effect=Exception("stop")):
@@ -101,7 +115,7 @@ class TestDataflowJobStatusTriggerJobName:
         status.name = "JOB_STATE_DONE"
 
         trigger.async_hook.list_jobs = mock.AsyncMock(
-            return_value=[old_job, new_job]
+            return_value=AsyncPager([old_job, new_job])
         )
         trigger.async_hook.get_job_status = mock.AsyncMock(
             return_value=status

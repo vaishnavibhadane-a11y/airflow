@@ -88,10 +88,10 @@ class DataflowJobStatusSensor(BaseSensorOperator):
     ) -> None:
         super().__init__(**kwargs)
         if job_id is None and job_name is None:
-            raise AirflowException("Either job_id or job_name must be provided.")
+            raise ValueError("Either job_id or job_name must be provided.")
 
         if job_id is not None and job_name is not None:
-            raise AirflowException("Only one of job_id or job_name can be provided.")
+            raise ValueError("Only one of job_id or job_name can be provided.")
         self.job_id = job_id
         self.job_name = job_name 
         self.expected_statuses = (
@@ -134,7 +134,7 @@ class DataflowJobStatusSensor(BaseSensorOperator):
         if job_status in self.expected_statuses:
             return True
         if job_status in DataflowJobStatus.TERMINAL_STATES:
-            message = f"Job with id '{job_id}' is already in state: {job_status}"
+            message = f"Job with id '{job_id}' is already in terminal state: {job_status}"
             raise AirflowException(message)
 
         return False

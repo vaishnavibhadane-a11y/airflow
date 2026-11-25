@@ -200,10 +200,10 @@ class DataflowJobStatusTrigger(BaseTrigger):
     ):
         super().__init__()
         if job_id is None and job_name is None:
-            raise AirflowException("Either job_id or job_name must be provided.")
+            raise ValueError("Either job_id or job_name must be provided.")
 
         if job_id is not None and job_name is not None:
-            raise AirflowException("Only one of job_id or job_name can be provided.")
+            raise ValueError("Only one of job_id or job_name can be provided.")
 
         self.job_id = job_id
         self.job_name = job_name
@@ -250,7 +250,11 @@ class DataflowJobStatusTrigger(BaseTrigger):
                              location=self.location,
                     )
 
-                    matched_jobs = [job for job in jobs if job.name == self.job_name]
+                    matched_jobs = []
+
+                    async for job in jobs:
+                        if job.name == self.job_name:
+                            matched_jobs.append(job)
 
                     if not matched_jobs:
                         self.log.info("Job with name '%s' not found yet.", self.job_name)
