@@ -43,6 +43,7 @@ class BackfillPostBody(StrictBaseModel):
         "then the ``[core] rerun_with_latest_version`` config option, "
         "and finally ``True`` (the historical default for backfills).",
     )
+    task_ids: list[str] | None = None  # <-- ADDED
 
 
 class BackfillResponse(BaseModel):
@@ -60,6 +61,7 @@ class BackfillResponse(BaseModel):
     completed_at: datetime | None
     updated_at: datetime
     dag_display_name: str = Field(validation_alias=AliasPath("dag_model", "dag_display_name"))
+    task_ids: list[str] | None = None  # <-- ADDED
 
 
 class BackfillCollectionResponse(BaseModel):

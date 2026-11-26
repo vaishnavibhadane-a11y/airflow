@@ -123,6 +123,13 @@ class InvalidBackfillConf(AirflowException):
     :meta private:
     """
 
+class InvalidBackfillTaskIds(AirflowException):
+    """
+    Raised when the provided ``task_ids`` are empty or do not match any tasks in the DAG.
+
+    :meta private:
+    """
+
 
 class NoBackfillRunsToCreate(ValueError):
     """
@@ -187,6 +194,8 @@ class Backfill(Base):
         String(512),
         nullable=True,
     )  # The user that triggered the Backfill, if applicable
+
+    task_ids: Mapped[list[str] | None] = mapped_column(sa.JSON(), nullable=True)
 
     backfill_dag_run_associations = relationship("BackfillDagRun", back_populates="backfill")
 
@@ -291,6 +300,7 @@ def _validate_backfill_params(
     to_date: datetime,
     reprocess_behavior: ReprocessBehavior | None,
     dag_run_conf: dict | None = None,
+    task_ids: list[str] | None = None,
 ) -> None:
 
     if from_date > to_date:
@@ -302,7 +312,19 @@ def _validate_backfill_params(
     if from_date >= current_time and to_date >= current_time:
         raise InvalidBackfillDate("Backfill cannot be executed for future dates.")
 
-    depends_on_past = any(x.depends_on_past for x in dag.tasks)
+    if task_ids is not None:  # <-- ADDED BLOCK
+        if not task_ids:
+            raise InvalidBackfillTaskIds("task_ids cannot be empty.")
+        unknown_tasks = sorted(set(task_ids) - set(dag.task_dict.keys()))
+        if unknown_tasks:
+            raise InvalidBackfillTaskIds(
+                f"Task IDs {unknown_tasks} were not found in Dag '{dag.dag_id}'."
+            )
+        tasks_to_check = [dag.task_dict[tid] for tid in task_ids]
+    else:
+        tasks_to_check = list(dag.tasks)
+
+    depends_on_past = any(x.depends_on_past for x in tasks_to_check)
     if depends_on_past:
         if reverse is True:
             raise InvalidBackfillDirection(
@@ -329,6 +351,7 @@ def _do_dry_run(
     reprocess_behavior: ReprocessBehavior,
     session: Session,
     dag_run_conf: dict | None = None,
+    task_ids: list[str] | None = None,  # <-- ADDED
 ) -> Iterable[DagRunInfo]:
     from airflow.models.serialized_dag import SerializedDagModel
 
@@ -351,6 +374,7 @@ def _do_dry_run(
         to_date,
         reprocess_behavior,
         dag_run_conf,
+        task_ids=task_ids,  # <-- ADDED
     )
     dagrun_info_list = _get_info_list(
         dag=dag,
@@ -384,6 +408,7 @@ def _create_backfill_dag_run_non_partitioned(
     triggering_user_name: str | None,
     run_on_latest_version: bool,
     session: Session,
+    task_ids: list[str] | None = None
 ) -> None:
     from airflow.models.dagrun import DagRun
 
@@ -423,6 +448,7 @@ def _create_backfill_dag_run_non_partitioned(
                     sort_ordinal=backfill_sort_ordinal,
                     run_on_latest=run_on_latest_version,
                     dag_run_conf=dag_run_conf,
+                    task_ids=task_ids,
                 )
             else:
                 session.add(
@@ -580,6 +606,7 @@ def _handle_clear_run(
     sort_ordinal: int,
     run_on_latest: bool = False,
     dag_run_conf: dict | None = None,
+    task_ids: list[str] | None = None,
 ) -> None:
     """Clear the existing Dag run and update backfill metadata."""
     from sqlalchemy.sql import update
@@ -594,6 +621,7 @@ def _handle_clear_run(
         session=session,
         dry_run=False,
         run_on_latest_version=run_on_latest,
+        task_ids=task_ids,
     )
 
     # Update backfill_id, run_type, and optionally conf in DagRun table
@@ -631,6 +659,7 @@ def _create_backfill(
     triggering_user_name: str | None,
     reprocess_behavior: ReprocessBehavior | None = None,
     run_on_latest_version: bool = False,
+    task_ids: list[str] | None = None,  # <-- ADDED
 ) -> Backfill:
     from airflow.models import DagModel
     from airflow.models.serialized_dag import SerializedDagModel
@@ -697,6 +726,7 @@ def _create_backfill(
             reprocess_behavior=reprocess_behavior,
             dag_model=dag,
             triggering_user_name=triggering_user_name,
+            task_ids=task_ids,
         )
         session.add(backfill)
         # Commit immediately so the backfill is visible to concurrent requests
@@ -799,6 +829,7 @@ def _create_runs_non_partitioned(
             triggering_user_name=backfill.triggering_user_name,
             run_on_latest_version=run_on_latest_version,
             session=session,
+            task_ids=backfill.task_ids,
         )
         log.info(
             "Created backfill Dag run.",

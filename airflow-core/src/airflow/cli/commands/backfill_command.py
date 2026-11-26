@@ -57,6 +57,8 @@ def create_backfill(args) -> None:
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in --dag-run-conf: {e}")
 
+    task_ids = [t.strip() for t in args.task_ids.split(",") if t.strip()] if args.task_ids is not None else None
+
     with create_session() as session:
         resolved_run_on_latest = resolve_run_on_latest_version(
             args.run_on_latest_version,
@@ -77,6 +79,7 @@ def create_backfill(args) -> None:
             dag_run_conf=dag_run_conf,
             reprocess_behavior=reprocess_behavior,
             run_on_latest_version=resolved_run_on_latest,
+            task_ids=task_ids,
         )
         for k, v in params.items():
             console.print(f"    - {k} = {v}")
@@ -88,7 +91,9 @@ def create_backfill(args) -> None:
                 reverse=args.run_backwards,
                 reprocess_behavior=reprocess_behavior or ReprocessBehavior.NONE,
                 dag_run_conf=dag_run_conf,
+                task_ids=task_ids,
                 session=session,
+
             )
         console.print("Runs to be attempted:")
         rows = [
@@ -116,6 +121,7 @@ def create_backfill(args) -> None:
             triggering_user_name=user,
             reprocess_behavior=reprocess_behavior,
             run_on_latest_version=resolved_run_on_latest,
+            task_ids=task_ids,
         )
     except NoBackfillRunsToCreate as e:
         console.print(f"[yellow]Warning:[/yellow] {e}")
