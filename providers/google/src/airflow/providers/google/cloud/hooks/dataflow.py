@@ -1172,6 +1172,30 @@ class DataflowHook(GoogleBaseHook):
             location=location,
         )
         return jobs_controller.fetch_job_by_id(job_id)
+    
+    @GoogleBaseHook.fallback_to_default_project_id
+    def find_job_by_name(
+        self,
+        job_name: str,
+        project_id: str = PROVIDE_PROJECT_ID,
+        location: str = DEFAULT_DATAFLOW_LOCATION,
+    ) -> dict | None:
+        jobs_controller = _DataflowJobsController(
+            dataflow=self.get_conn(),
+            project_number=project_id,
+            location=location,
+        )
+
+        jobs = jobs_controller._fetch_all_jobs()
+        matching_jobs = [job for job in jobs if job["name"] == job_name]
+
+        if not matching_jobs:
+            return None
+
+        return max(
+            matching_jobs,
+            key=lambda job: job.get("createTime") or job.get("startTime", ""),
+        )
 
     @GoogleBaseHook.fallback_to_default_project_id
     def fetch_job_id_by_name(
