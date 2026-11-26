@@ -24,6 +24,7 @@ import textwrap
 import warnings
 from collections.abc import Generator
 from datetime import datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -119,28 +120,8 @@ def _executor_exists(executor_name: str, team_name: str | None) -> bool:
     return False
 
 
-def _validate_executor_fields(dag: DAG, bundle_name: str | None = None) -> None:
+def _validate_executor_fields(dag: DAG, dag_team_name: str | None = None) -> None:
     """Validate that executors specified in tasks are available and owned by the same team as the dag bundle."""
-    import logging
-
-    log = logging.getLogger(__name__)
-    dag_team_name = None
-
-    # Check if multi team is available by reading the multi_team configuration (which is boolean)
-    if conf.getboolean("core", "multi_team"):
-        # Get team name from bundle configuration if available
-        if bundle_name:
-            from airflow.dag_processing.bundles.manager import DagBundlesManager
-
-            bundle_manager = DagBundlesManager()
-            bundle_config = bundle_manager._bundle_config[bundle_name]
-
-            dag_team_name = bundle_config.team_name
-            if dag_team_name:
-                log.debug(
-                    "Found team '%s' for DAG '%s' via bundle '%s'", dag_team_name, dag.dag_id, bundle_name
-                )
-
     for task in dag.tasks:
         if not task.executor:
             continue
@@ -204,15 +185,15 @@ class DagBag(LoggingMixin):
         known_pools: set[str] | None = None,
         bundle_path: Path | None = None,
         bundle_name: str | None = None,
-        validate_executors: bool = True,   # added flag 
+        validate_executors: bool = True,  # added flag
         *,
         include_examples: bool | ArgNotSet = NOTSET,
     ):
         super().__init__()
         self.bundle_path = bundle_path
         self.bundle_name = bundle_name
-        self.validate_executors = validate_executors   #added
-        
+        self.validate_executors = validate_executors  # added
+
         if is_arg_set(include_examples):
             warnings.warn(
                 "Passing `include_examples` to DagBag is deprecated and will be removed in a "
@@ -256,6 +237,15 @@ class DagBag(LoggingMixin):
     def size(self) -> int:
         """:return: the amount of dags contained in this dagbag"""
         return len(self.dags)
+
+    @cached_property
+    def _bundle_team_name(self) -> str | None:
+        # Resolved once per bag: building a DagBundlesManager re-parses the whole bundle config.
+        if not self.bundle_name or not conf.getboolean("core", "multi_team"):
+            return None
+        from airflow.dag_processing.bundles.manager import DagBundlesManager
+
+        return DagBundlesManager()._bundle_config[self.bundle_name].team_name
 
     @property
     def dag_ids(self) -> list[str]:
@@ -362,7 +352,7 @@ class DagBag(LoggingMixin):
                     lineno=w.line_number or 0,
                 )
 
-        bagged_dags = [] 
+        bagged_dags = []
         for dag in result.dags:
             try:
                 if dag.fileloc is None:
@@ -371,7 +361,7 @@ class DagBag(LoggingMixin):
                 dag.validate()
                 # added this check based on flag (by default its value is true)
                 if self.validate_executors:
-                    _validate_executor_fields(dag, self.bundle_name)
+                    _validate_executor_fields(dag, self._bundle_team_name)
                 self.bag_dag(dag=dag)
                 bagged_dags.append(dag)
             except AirflowClusterPolicySkipDag:
@@ -581,7 +571,9 @@ class BundleDagBag(DagBag):
     Same parameters as DagBag, but bundle_path is required and examples are not loaded.
     """
 
-    def __init__(self, *args, bundle_path: Path | None = None, include_examples: bool | ArgNotSet = NOTSET, **kwargs):
+    def __init__(
+        self, *args, bundle_path: Path | None = None, include_examples: bool | ArgNotSet = NOTSET, **kwargs
+    ):
         if not bundle_path:
             raise ValueError("bundle_path is required for BundleDagBag")
 
@@ -595,7 +587,7 @@ class BundleDagBag(DagBag):
                 "Bundles do not contain example DAGs, so include_examples is always False.",
                 UserWarning,
                 stacklevel=2,
-                )
+            )
         kwargs["bundle_path"] = bundle_path
         super().__init__(*args, include_examples=NOTSET, **kwargs)
 
