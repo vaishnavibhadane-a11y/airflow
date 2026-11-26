@@ -36,14 +36,14 @@ Metadata format (the existing Go manifest is already valid; new keys are optiona
 
     dags:
       simple_dag:
-        tasks: [extract, transform, load]   # existing field
-        dependencies:                        # optional: task -> list of upstream tasks
+        tasks: [extract, transform, load]
+        dependencies:
           transform: [extract]
           load: [transform]
-        schedule: "@daily"                   # optional (cron, preset, or null)
-        description: "..."                   # optional
-        tags: [go]                           # optional
-        task_options:                        # optional, per task
+        schedule: "@daily"
+        description: "..."
+        tags: [go]
+        task_options:
           load: {retries: 1, retry_delay_seconds: 5}
 
 The importers are registered by ``DagImporterRegistry`` when
@@ -77,15 +77,12 @@ from airflow.dag_processing.importers.base import (
 
 log = logging.getLogger(__name__)
 
-# --- Executable bundle footer (task-sdk/docs/executable-bundle-spec.rst) -----------------
 FOOTER_SIZE = 64
 FOOTER_MAGIC = b"AFBNDL01"
 FOOTER_VERSION = 1
 
-# --- Java metadata entries inside the JAR -------------------------------------------------
 JAVA_METADATA_ENTRIES = ("META-INF/airflow-dags.json", "META-INF/airflow-dags.yaml")
 
-# Task options accepted in metadata -> converter to the @task.stub / BaseOperator argument.
 _TASK_OPTIONS: dict[str, tuple[str, Any]] = {
     "retries": ("retries", int),
     "retry_delay_seconds": ("retry_delay", lambda v: datetime.timedelta(seconds=float(v))),
@@ -99,15 +96,11 @@ _TASK_OPTIONS: dict[str, tuple[str, Any]] = {
     "queue": ("queue", str),
 }
 _DAG_OPTIONS = ("description", "tags", "catchup", "max_active_runs", "max_active_tasks", "doc_md")
+_DAG_KEYS = frozenset({"tasks", "dependencies", "task_options", "schedule", "start_date", *_DAG_OPTIONS})
 
 
 class LangSdkMetadataError(ValueError):
     """Raised when bundle metadata is missing or malformed."""
-
-
-# =========================================================================================
-# Reading metadata
-# =========================================================================================
 
 
 def has_bundle_magic(path: str | os.PathLike[str]) -> bool:
@@ -148,7 +141,6 @@ def read_executable_bundle(path: str | os.PathLike[str]) -> tuple[dict[str, Any]
         if source_start <= 0:
             raise LangSdkMetadataError("invalid footer lengths (empty or negative binary region)")
 
-        # Integrity: SHA-256 over the binary region [0, source_start).
         digest = hashlib.sha256()
         f.seek(0)
         remaining = source_start
@@ -188,10 +180,6 @@ def read_java_metadata(path: str | os.PathLike[str]) -> dict[str, Any] | None:
         raise LangSdkMetadataError(f"cannot read JAR: {e}") from e
     return None
 
-
-# =========================================================================================
-# Building Dags
-# =========================================================================================
 
 _STUB_CALLABLES: dict[str, Any] = {}
 
@@ -293,6 +281,10 @@ def build_dag(
     spec = spec or {}
     if not isinstance(spec, dict):
         raise LangSdkMetadataError(f"Dag {dag_id!r}: entry must be a mapping")
+    if unknown := sorted(set(spec) - _DAG_KEYS):
+        raise LangSdkMetadataError(
+            f"Dag {dag_id!r}: unsupported key(s) {unknown} (supported: {sorted(_DAG_KEYS)})"
+        )
     entries = _task_entries(dag_id, spec)
     upstream = _upstreams(dag_id, spec, entries)
 
@@ -312,7 +304,6 @@ def build_dag(
             for up in ups:
                 operators[up] >> operators[task_id]
 
-    # Point the Dag at the bundle file, not at this module.
     dag.fileloc = fileloc
     for attr, value in (("relative_fileloc", relative_fileloc), ("bundle_name", bundle_name)):
         if value is not None:
@@ -321,11 +312,6 @@ def build_dag(
             except AttributeError:
                 log.debug("Dag object has no settable %s; skipping", attr)
     return dag
-
-
-# =========================================================================================
-# Importers
-# =========================================================================================
 
 
 def _iter_files(directory: str | os.PathLike[str]) -> Iterator[str]:
@@ -389,7 +375,6 @@ class _LangSdkImporter(AbstractDagImporter):
 
         errors = []
         if problems:
-            # DagBag keys import errors by file, so combine them into one message.
             errors.append(
                 DagImportError(
                     file_path=relative, message="\n".join(problems), error_type=f"{self.language}_bundle"

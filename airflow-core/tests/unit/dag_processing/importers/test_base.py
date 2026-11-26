@@ -35,7 +35,9 @@ from airflow.dag_processing.importers.base import (
 from airflow.dag_processing.importers.lang_sdk_importer import ExecutableBundleImporter, JavaJarImporter
 from airflow.dag_processing.importers.python_importer import PythonDagImporter
 
-FLAG_ENV = "AIRFLOW__DAG_PROCESSOR__ENABLE_LANG_SDK_IMPORTERS"
+from tests_common.test_utils.config import conf_vars
+
+FLAG = ("dag_processor", "enable_lang_sdk_importers")
 
 
 def make_bundle(path: Path) -> Path:
@@ -71,8 +73,15 @@ def fresh_registry():
 
 
 @pytest.fixture
-def lang_sdk_enabled(monkeypatch):
-    monkeypatch.setenv(FLAG_ENV, "True")
+def lang_sdk_enabled():
+    with conf_vars({FLAG: "True"}):
+        yield
+
+
+@pytest.fixture
+def lang_sdk_disabled():
+    with conf_vars({FLAG: "False"}):
+        yield
 
 
 @pytest.fixture
@@ -87,17 +96,25 @@ def dag_folder(tmp_path):
 
 
 class TestDefaultRegistration:
-    def test_lang_sdk_importers_off_by_default(self, monkeypatch):
-        monkeypatch.delenv(FLAG_ENV, raising=False)
-        registry = get_importer_registry()
+    def test_lang_sdk_importers_off_by_default(self):
+        with conf_vars({FLAG: None}):
+            registry = get_importer_registry()
 
         assert set(registry.supported_extensions()) == {".py", ".zip"}
         assert registry.get_importer("go_bundle") is None
         assert registry.get_importer("dags.jar") is None
 
-    def test_explicitly_disabled(self, monkeypatch):
-        monkeypatch.setenv(FLAG_ENV, "False")
+    def test_explicitly_disabled(self, lang_sdk_disabled):
         assert set(get_importer_registry().supported_extensions()) == {".py", ".zip"}
+
+    @pytest.mark.parametrize("value", ["yes", "Ture", "enabled"])
+    def test_invalid_value_keeps_importers_off(self, value, caplog):
+        """A typo must not break parsing of Python Dags: log it and keep the feature off."""
+        with conf_vars({FLAG: value}):
+            registry = get_importer_registry()
+
+        assert set(registry.supported_extensions()) == {".py", ".zip"}
+        assert "enable_lang_sdk_importers" in caplog.text
 
     def test_python_importer_always_registered(self, lang_sdk_enabled):
         registry = get_importer_registry()
@@ -122,13 +139,13 @@ class TestLangSdkRegistration:
     def test_singleton(self, lang_sdk_enabled):
         assert get_importer_registry() is get_importer_registry()
 
-    def test_reset_picks_up_config_change(self, monkeypatch):
-        monkeypatch.setenv(FLAG_ENV, "False")
-        assert "" not in get_importer_registry().supported_extensions()
+    def test_reset_picks_up_config_change(self):
+        with conf_vars({FLAG: "False"}):
+            assert "" not in get_importer_registry().supported_extensions()
 
         DagImporterRegistry.reset()
-        monkeypatch.setenv(FLAG_ENV, "True")
-        assert "" in get_importer_registry().supported_extensions()
+        with conf_vars({FLAG: "True"}):
+            assert "" in get_importer_registry().supported_extensions()
 
 
 class TestCanHandle:
@@ -170,8 +187,7 @@ class TestListDagFiles:
         found = sorted(Path(p).name for p in get_importer_registry().list_dag_files(dag_folder))
         assert found == ["dags.jar", "go_bundle", "python_dag.py"]
 
-    def test_without_flag_only_python(self, monkeypatch, dag_folder):
-        monkeypatch.delenv(FLAG_ENV, raising=False)
+    def test_without_flag_only_python(self, lang_sdk_disabled, dag_folder):
         found = sorted(Path(p).name for p in get_importer_registry().list_dag_files(dag_folder))
         assert found == ["python_dag.py"]
 

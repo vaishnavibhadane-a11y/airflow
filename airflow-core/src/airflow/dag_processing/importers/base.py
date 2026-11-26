@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 
 from airflow._shared.module_loading.file_discovery import find_path_from_directory
 from airflow.configuration import conf
+from airflow.exceptions import AirflowConfigException
 from airflow.utils.file import might_contain_dag
 
 if TYPE_CHECKING:
@@ -189,7 +190,15 @@ class DagImporterRegistry:
 
         # Language-SDK importers: Dags defined natively in Go (executable bundles) or
         # Java (JARs), read from build-time metadata. Off by default.
-        if conf.getboolean("dag_processor", "enable_lang_sdk_importers", fallback=False):
+        try:
+            lang_sdk_enabled = conf.getboolean("dag_processor", "enable_lang_sdk_importers", fallback=False)
+        except AirflowConfigException:
+            log.exception(
+                "Invalid value for [dag_processor] enable_lang_sdk_importers; "
++               "language-SDK importers stay disabled. Use True or False."
+            )
+            lang_sdk_enabled = False
+        if lang_sdk_enabled:
             from airflow.dag_processing.importers.lang_sdk_importer import (
                 ExecutableBundleImporter,
                 JavaJarImporter,

@@ -143,7 +143,6 @@ class TestExecutableBundleImporter:
     def test_tasks_are_stubs(self, tmp_path):
         bundle = make_bundle(tmp_path / "b", MANIFEST_HEAD + "dags:\n  d:\n    tasks: [a]\n")
         (dag,) = import_file(ExecutableBundleImporter(), bundle).dags
-        # Same operator class @task.stub creates (``is_stub`` is not available in every version).
         assert type(dag.get_task("a")).__name__ == "_StubOperator"
 
     def test_multiple_dags_in_one_bundle(self, tmp_path):
@@ -176,6 +175,8 @@ class TestExecutableBundleImporter:
             ("    tasks: [a, a]\n", "duplicate task ids"),
             ("    tasks: [a]\n    dependencies: {a: [zzz]}\n", "unknown tasks"),
             ("    tasks: [a]\n    task_options: {a: {bogus: 1}}\n", "unsupported option"),
+            ("    tasks: [a]\n    task_groups: {g: [a]}\n", "unsupported key"),
+            ("    tasks: [a]\n    schedul: '@daily'\n", "unsupported key"),
         ],
     )
     def test_invalid_metadata_reports_error(self, tmp_path, dag_yaml, message):
@@ -202,6 +203,49 @@ class TestExecutableBundleImporter:
         (dag,) = import_file(ExecutableBundleImporter(), bundle).dags
         with pytest.raises(Exception, match="(?i)cycle"):
             dag.check_cycle()
+
+    def test_fan_out_fan_in(self, tmp_path):
+        bundle = make_bundle(
+            tmp_path / "b",
+            MANIFEST_HEAD + "dags:\n  d:\n    tasks: [extract, a, b, c, merge]\n"
+            "    dependencies: {a: [extract], b: [extract], c: [extract], merge: [a, b, c]}\n",
+        )
+        (dag,) = import_file(ExecutableBundleImporter(), bundle).dags
+        assert dag.get_task("extract").downstream_task_ids == {"a", "b", "c"}
+        assert dag.get_task("merge").upstream_task_ids == {"a", "b", "c"}
+        assert [t.task_id for t in dag.roots] == ["extract"]
+        assert [t.task_id for t in dag.leaves] == ["merge"]
+
+    def test_trigger_rule_and_timeouts(self, tmp_path):
+        bundle = make_bundle(
+            tmp_path / "b",
+            MANIFEST_HEAD + "dags:\n  d:\n    tasks: [a, cleanup]\n    dependencies: {cleanup: [a]}\n"
+            "    task_options: {cleanup: {trigger_rule: all_done, execution_timeout_seconds: 60}}\n",
+        )
+        cleanup = import_file(ExecutableBundleImporter(), bundle).dags[0].get_task("cleanup")
+        assert cleanup.trigger_rule == "all_done"
+        assert cleanup.execution_timeout == datetime.timedelta(seconds=60)
+
+    def test_invalid_trigger_rule_reports_error(self, tmp_path):
+        bundle = make_bundle(
+            tmp_path / "b",
+            MANIFEST_HEAD + "dags:\n  d:\n    tasks: [a]\n    task_options: {a: {trigger_rule: x}}\n",
+        )
+        result = import_file(ExecutableBundleImporter(), bundle)
+        assert result.dags == []
+        assert "trigger_rule" in result.errors[0].message
+
+    def test_large_dag(self, tmp_path):
+        n = 200
+        tasks = ", ".join(f"t{i}" for i in range(n))
+        deps = ", ".join(f"t{i}: [t{i - 1}]" for i in range(1, n))
+        bundle = make_bundle(
+            tmp_path / "b",
+            MANIFEST_HEAD + f"dags:\n  d:\n    tasks: [{tasks}]\n    dependencies: {{{deps}}}\n",
+        )
+        (dag,) = import_file(ExecutableBundleImporter(), bundle).dags
+        assert len(dag.tasks) == n
+        dag.check_cycle()
 
     def test_list_dag_files_finds_only_bundles(self, tmp_path):
         make_bundle(tmp_path / "bundle_a", MANIFEST_HEAD + "dags:\n  d:\n    tasks: [a]\n")
@@ -258,7 +302,6 @@ class TestJavaJarImporter:
         assert found == ["dags.jar"]
 
 
-# Placeholder callables for the hand-written stub Dag in TestSerialization.
 def extract(): ...
 
 
@@ -284,7 +327,6 @@ class TestSerialization:
         (native,) = import_file(ExecutableBundleImporter(), bundle).dags
 
         with DAG(dag_id="etl", schedule="@daily") as stub_dag:
-            # Module-level functions, like in a real stub file (python_callable_name == task id).
             e = task.stub(queue="golang")(extract)()
             t = task.stub(queue="golang")(transform)()
             ld = task.stub(queue="golang", retries=1, retry_delay=datetime.timedelta(seconds=5))(load)()
