@@ -32,8 +32,10 @@ import json
 import uuid
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 
+from airflow import settings
 from airflow.serialization.serialized_objects import BaseSerialization
 
 from tests_common.test_utils.paths import AIRFLOW_CORE_SOURCES_PATH
@@ -298,6 +300,233 @@ class TestMigration0094ExtendedJsonEncoding:
         }
         assert json.loads(by_id[unwrapped_deadline_id]["callback"]) == {
             "__data__": {"path": "alerts.legacy", "kwargs": {"k": "v"}},
+            "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+            "__version__": 0,
+        }
+
+
+@pytest.mark.db_test
+class TestMigration0094PostgresEncoding:
+    """PostgreSQL-backed tests exercising pg_temp.encode_extended/decode_extended and CTEs."""
+
+    @staticmethod
+    def _create_pg_temp_tables(conn):
+        conn.execute(
+            sa.text(
+                """
+                CREATE TEMP TABLE dag_run (
+                    id      INTEGER PRIMARY KEY,
+                    dag_id  TEXT NOT NULL
+                ) ON COMMIT DROP;
+
+                CREATE TEMP TABLE deadline (
+                    id              UUID PRIMARY KEY,
+                    dagrun_id       INTEGER NOT NULL,
+                    deadline_time   TIMESTAMPTZ NOT NULL,
+                    callback        JSON,
+                    callback_state  VARCHAR(20),
+                    trigger_id      INTEGER,
+                    callback_id     UUID,
+                    missed          BOOLEAN
+                ) ON COMMIT DROP;
+
+                CREATE TEMP TABLE callback (
+                    id              UUID PRIMARY KEY,
+                    type            VARCHAR(20) NOT NULL,
+                    fetch_method    VARCHAR(20) NOT NULL,
+                    data            JSON NOT NULL,
+                    state           VARCHAR(10) NOT NULL,
+                    priority_weight INTEGER NOT NULL,
+                    created_at      TIMESTAMPTZ NOT NULL
+                ) ON COMMIT DROP;
+                """
+            )
+        )
+
+    @pytest.mark.backend("postgres")
+    def test_upgrade_postgresql_encodes_nested_kwargs_and_empty_lists(self):
+        null_id = str(uuid.uuid4())
+        empty_kw_id = str(uuid.uuid4())
+        nested_id = str(uuid.uuid4())
+        nested_kwargs = {
+            "tags": {"env": "prod", "owner": {"team": "data"}},
+            "empty_list": [],
+            "nested_list": [{"step": 1}, {"step": 2}],
+        }
+
+        with settings.engine.begin() as conn:
+            self._create_pg_temp_tables(conn)
+            conn.execute(sa.text("INSERT INTO dag_run (id, dag_id) VALUES (1, 'pg_dag')"))
+            conn.execute(
+                sa.text(
+                    "INSERT INTO deadline (id, dagrun_id, deadline_time, callback, callback_state)"
+                    " VALUES (:id, 1, '2025-01-01T00:00:00Z', CAST(:cb AS json), :state)"
+                ),
+                [
+                    {"id": null_id, "cb": None, "state": None},
+                    {
+                        "id": empty_kw_id,
+                        "cb": json.dumps(
+                            {
+                                "__data__": {"path": "alerts.empty", "kwargs": {}},
+                                "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+                                "__version__": 0,
+                            }
+                        ),
+                        "state": "pending",
+                    },
+                    {
+                        "id": nested_id,
+                        "cb": json.dumps(
+                            {
+                                "__data__": {"path": "alerts.nested", "kwargs": nested_kwargs},
+                                "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+                                "__version__": 0,
+                            }
+                        ),
+                        "state": "queued",
+                    },
+                ],
+            )
+
+            # batch_size=2 forces both the main loop and final-batch execution paths
+            _migration._upgrade_postgresql(conn, batch_size=2)
+
+            rows = (
+                conn.execute(
+                    sa.text(
+                        "SELECT d.id::text AS deadline_id, d.missed, c.data"
+                        " FROM deadline d JOIN callback c ON d.callback_id = c.id"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+
+        by_id = {r["deadline_id"]: r for r in rows}
+        assert len(by_id) == 3
+        assert by_id[null_id]["missed"] is False
+
+        nested_raw = by_id[nested_id]["data"]
+        if isinstance(nested_raw, str):
+            nested_raw = json.loads(nested_raw)
+        assert nested_raw["__type"] == "dict"
+        assert nested_raw["__var"]["kwargs"]["__type"] == "dict"
+        assert nested_raw["__var"]["kwargs"]["__var"]["tags"]["__type"] == "dict"
+        assert nested_raw["__var"]["kwargs"]["__var"]["tags"]["__var"]["owner"]["__type"] == "dict"
+        assert nested_raw["__var"]["kwargs"]["__var"]["empty_list"] == []
+        assert nested_raw["__var"]["kwargs"]["__var"]["nested_list"][0]["__type"] == "dict"
+
+        assert BaseSerialization.deserialize(nested_raw) == {
+            "path": "alerts.nested",
+            "kwargs": nested_kwargs,
+            "prefix": "deadline_alerts",
+            "dag_id": "pg_dag",
+        }
+        empty_raw = by_id[empty_kw_id]["data"]
+        if isinstance(empty_raw, str):
+            empty_raw = json.loads(empty_raw)
+        assert BaseSerialization.deserialize(empty_raw) == {
+            "path": "alerts.empty",
+            "kwargs": {},
+            "prefix": "deadline_alerts",
+            "dag_id": "pg_dag",
+        }
+
+    @pytest.mark.backend("postgres")
+    def test_downgrade_postgresql_unwraps_and_strips_context(self):
+        wrapped_deadline_id = str(uuid.uuid4())
+        wrapped_cb_id = str(uuid.uuid4())
+        unwrapped_deadline_id = str(uuid.uuid4())
+        unwrapped_cb_id = str(uuid.uuid4())
+        third_deadline_id = str(uuid.uuid4())
+        third_cb_id = str(uuid.uuid4())
+
+        wrapped_payload = _migration._serialize_extended(
+            {
+                "path": "alerts.notify",
+                "kwargs": {
+                    "tags": {"env": "prod"},
+                    "context": {"dag_run": {"run_id": "manual__1"}},
+                },
+                "prefix": "deadline_alerts",
+                "dag_id": "pg_dag",
+            }
+        )
+        legacy_unwrapped_payload = {
+            "path": "alerts.legacy",
+            "kwargs": {"k": "v", "context": {"dag_run": {}}},
+            "prefix": "deadline_alerts",
+            "dag_id": "pg_dag",
+        }
+        third_payload = _migration._serialize_extended(
+            {
+                "path": "alerts.third",
+                "kwargs": {"items": [{"a": 1}], "context": "strip_me"},
+                "prefix": "deadline_alerts",
+                "dag_id": "pg_dag",
+            }
+        )
+
+        with settings.engine.begin() as conn:
+            self._create_pg_temp_tables(conn)
+            conn.execute(sa.text("INSERT INTO dag_run (id, dag_id) VALUES (1, 'pg_dag')"))
+            conn.execute(
+                sa.text(
+                    "INSERT INTO callback (id, type, fetch_method, data, state, priority_weight, created_at)"
+                    " VALUES (:id, 'triggerer', 'import_path', CAST(:data AS json), 'pending', 1, '2025-01-01T00:00:00Z')"
+                ),
+                [
+                    {"id": wrapped_cb_id, "data": json.dumps(wrapped_payload)},
+                    {"id": unwrapped_cb_id, "data": json.dumps(legacy_unwrapped_payload)},
+                    {"id": third_cb_id, "data": json.dumps(third_payload)},
+                ],
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO deadline (id, dagrun_id, deadline_time, callback, callback_state, callback_id, missed)"
+                    " VALUES (:id, 1, '2025-01-01T00:00:00Z', NULL, NULL, :cb_id, FALSE)"
+                ),
+                [
+                    {"id": wrapped_deadline_id, "cb_id": wrapped_cb_id},
+                    {"id": unwrapped_deadline_id, "cb_id": unwrapped_cb_id},
+                    {"id": third_deadline_id, "cb_id": third_cb_id},
+                ],
+            )
+
+            # batch_size=2 exercises both the windowed batch UPDATE and final-batch UPDATE
+            _migration._downgrade_postgresql(conn, batch_size=2)
+
+            rows = (
+                conn.execute(sa.text("SELECT id::text AS id, callback, callback_id FROM deadline"))
+                .mappings()
+                .all()
+            )
+
+        by_id = {r["id"]: r for r in rows}
+        assert by_id[wrapped_deadline_id]["callback_id"] is None
+        cb1 = by_id[wrapped_deadline_id]["callback"]
+        cb2 = by_id[unwrapped_deadline_id]["callback"]
+        cb3 = by_id[third_deadline_id]["callback"]
+        if isinstance(cb1, str):
+            cb1 = json.loads(cb1)
+        if isinstance(cb2, str):
+            cb2 = json.loads(cb2)
+        if isinstance(cb3, str):
+            cb3 = json.loads(cb3)
+
+        assert cb1 == {
+            "__data__": {"path": "alerts.notify", "kwargs": {"tags": {"env": "prod"}}},
+            "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+            "__version__": 0,
+        }
+        assert cb2 == {
+            "__data__": {"path": "alerts.legacy", "kwargs": {"k": "v"}},
+            "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
+            "__version__": 0,
+        }
+        assert cb3 == {
+            "__data__": {"path": "alerts.third", "kwargs": {"items": [{"a": 1}]}},
             "__classname__": "airflow.sdk.definitions.deadline.AsyncCallback",
             "__version__": 0,
         }
