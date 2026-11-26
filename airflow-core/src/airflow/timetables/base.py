@@ -24,6 +24,7 @@ from typing_extensions import NotRequired
 from airflow._shared.module_loading import qualname
 from airflow._shared.timezones import timezone
 from airflow.serialization.definitions.assets import SerializedAssetBase
+from airflow._shared.partition_keys import suggest_partition_key as suggest_partition_key_common
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
@@ -521,9 +522,12 @@ class Timetable(Protocol):
 
     def suggest_partition_key(self, now: DateTime) -> str | None:
         """Suggest a partition key for a manually triggered Dag."""
-        if not self.partitioned or self.partitioned_at_runtime:
-            return None
-        return self._compute_current_partition_key(now)
+        compute_key = getattr(self, "_compute_current_partition_key", None)
+        return suggest_partition_key_common(
+            partitioned=self.partitioned,
+            partitioned_at_runtime=self.partitioned_at_runtime,
+            compute_key=(lambda: compute_key(now)) if compute_key else None,
+        )
 
 def compute_rollup_fingerprint(timetable: Timetable) -> dict:
     """
@@ -570,14 +574,3 @@ def compute_rollup_fingerprint(timetable: Timetable) -> dict:
             entries[key] = encode_partition_mapper(mapper)
 
     return dict(sorted(entries.items()))
-
-
-def suggest_partition_key(self, now: DateTime) -> str | None:
-    if not self.partitioned or self.partitioned_at_runtime:
-        return None
-    return self._compute_current_partition_key(now)
-
-def _compute_current_partition_key(self, now: DateTime) -> str | None:
-    """Return the current partition key if supported."""
-    return None
-
