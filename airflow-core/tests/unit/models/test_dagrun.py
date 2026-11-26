@@ -86,6 +86,7 @@ from airflow.utils.state import DagRunState, State, TaskInstanceState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 from tests_common.test_utils import db
+from tests_common.test_utils.asserts import assert_queries_count
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.dag import sync_dag_to_db
 from tests_common.test_utils.db import clear_db_dags, clear_db_runs
@@ -766,6 +767,50 @@ class TestDagRun:
         assert dr_database.end_date is not None
         assert dr.end_date == dr_database.end_date
 
+    def test_fetch_task_instances_eager_loads_dag_model(self, dag_maker, session):
+        """fetch_task_instances loads dag_model with the TIs, so reading it issues no queries"""
+        with dag_maker(dag_id="test_fetch_tis_eager_dag_model", session=session):
+            EmptyOperator(task_id="t1")
+            EmptyOperator(task_id="t2")
+        dr = dag_maker.create_dagrun()
+        session.commit()
+        session.expunge_all()
+
+        tis = DagRun.fetch_task_instances(dag_id=dr.dag_id, run_id=dr.run_id, session=session)
+
+        assert len(tis) == 2
+        for ti in tis:
+            assert "dag_model" not in sa_inspect(ti).unloaded
+        with assert_queries_count(0, session=session):
+            assert [ti.dag_model.is_paused for ti in tis] == [False, False]
+
+    def test_fetch_task_instances_returns_tis_without_dag_model(self, session):
+        """TIs whose dag_id has no DagModel row are still returned, with dag_model set to None."""
+        dag = DAG(dag_id="test_fetch_tis_no_dag_model", schedule=None, start_date=DEFAULT_DATE)
+        task = EmptyOperator(task_id="t1", dag=dag)
+        run_id = "test_fetch_tis_no_dag_model_run"
+
+        session.add(
+            DagRun(
+                dag_id=dag.dag_id,
+                run_id=run_id,
+                run_type=DagRunType.MANUAL,
+                logical_date=DEFAULT_DATE,
+                start_date=DEFAULT_DATE,
+                state=DagRunState.RUNNING,
+            )
+        )
+        session.flush()
+        session.add(create_task_instance(task=task, run_id=run_id, dag_version_id=None))
+        session.commit()
+        assert session.scalar(select(DagModel).where(DagModel.dag_id == dag.dag_id)) is None
+        session.expunge_all()
+
+        tis = DagRun.fetch_task_instances(dag_id=dag.dag_id, run_id=run_id, session=session)
+
+        assert [ti.task_id for ti in tis] == ["t1"]
+        assert tis[0].dag_model is None
+
     def test_get_task_instance_on_empty_dagrun(self, dag_maker, session):
         """
         Make sure that a proper value is returned when a dagrun has no task instances
@@ -1395,7 +1440,7 @@ class TestDagRun:
         assert dag_run.version_number == dag_v.version_number
 
     def test_dag_run_dag_versions_with_null_created_dag_version(self, dag_maker, session):
-        """Test that dag_versions returns empty list when created_dag_version is None and bundle_version is populated."""
+        """dag_versions comes from the TIs and contains no None when created_dag_version is None."""
         with dag_maker(
             "test_dag_run_null_created_dag_version",
             schedule=datetime.timedelta(days=1),
@@ -1410,10 +1455,11 @@ class TestDagRun:
         session.merge(dag_run)
         session.flush()
 
-        # This should return empty list, not [None]
-        assert dag_run.dag_versions == []
-        assert isinstance(dag_run.dag_versions, list)
-        assert len(dag_run.dag_versions) == 0
+        # bundle_version no longer short-circuits (#71454): versions come from the TIs,
+        # and a missing created_dag_version must not add a None entry.
+        latest_version = DagVersion.get_latest_version(dag_run.dag_id, session=session)
+        assert dag_run.dag_versions == [latest_version]
+        assert None not in dag_run.dag_versions
 
     @pytest.mark.parametrize(
         "interval",
@@ -4960,6 +5006,7 @@ def test_mapped_expansion_with_detached_dag_run(dag_maker, session):
         session=session,
     )
 
+
 def test_dag_versions_does_not_short_circuit_on_bundle_version():
     """Verify DagRun.dag_versions evaluates TI versions even when bundle_version is set (#71454)."""
     dag_run = DagRun()
@@ -4970,11 +5017,10 @@ def test_dag_versions_does_not_short_circuit_on_bundle_version():
 
     dag_run._prefetched_dag_version_ids = None
 
-    with mock.patch.object(
-        DagRun, "_tih_dag_versions", new_callable=mock.PropertyMock
-    ) as mock_tih, mock.patch.object(
-        DagRun, "_ti_dag_versions", new_callable=mock.PropertyMock
-    ) as mock_ti:
+    with (
+        mock.patch.object(DagRun, "_tih_dag_versions", new_callable=mock.PropertyMock) as mock_tih,
+        mock.patch.object(DagRun, "_ti_dag_versions", new_callable=mock.PropertyMock) as mock_ti,
+    ):
         mock_tih.return_value = [dag_version_1]
         mock_ti.return_value = [dag_version_2]
 

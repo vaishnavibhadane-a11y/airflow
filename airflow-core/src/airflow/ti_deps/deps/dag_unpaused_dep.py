@@ -17,10 +17,18 @@
 # under the License.
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from airflow.ti_deps.deps.base_ti_dep import BaseTIDep
 from airflow.utils.session import provide_session
+
+
+def _loaded_relationship(ti, name: str):
+    """Return ti.<name> if already loaded, else None (never triggers a lazy load)."""
+    state = inspect(ti, raiseerr=False)
+    if state is None or name in state.unloaded:
+        return None
+    return getattr(ti, name)
 
 
 class DagUnpausedDep(BaseTIDep):
@@ -30,10 +38,14 @@ class DagUnpausedDep(BaseTIDep):
     IGNORABLE = True
 
     @staticmethod
-    def _is_dag_paused(dag_id: str, session) -> bool:
+    def _is_dag_paused(ti, session) -> bool:
         """Check if a dag is paused. Extracted to simplify testing."""
         from airflow.models.dag import DagModel
-        return session.scalar(select(DagModel.is_paused).where(DagModel.dag_id == dag_id))
+
+        dag_model = _loaded_relationship(ti, "dag_model")
+        if dag_model is not None:
+            return dag_model.is_paused
+        return session.scalar(select(DagModel.is_paused).where(DagModel.dag_id == ti.dag_id))
 
     @provide_session
     def _get_dep_statuses(self, ti, dep_context, *, session):
@@ -44,13 +56,19 @@ class DagUnpausedDep(BaseTIDep):
 
         # Allow downstream tasks of an in-flight (RUNNING) DagRun to be scheduled even if the DAG is paused
         try:
-            dr_state = session.scalar(
-                select(DagRun.state).where(DagRun.dag_id == ti.dag_id, DagRun.run_id == ti.run_id)
-            )
+            dag_run = _loaded_relationship(ti, "dag_run")
+            if dag_run is not None:
+                dr_state = dag_run.state
+            else:
+                dr_state = session.scalar(
+                    select(DagRun.state).where(DagRun.dag_id == ti.dag_id, DagRun.run_id == ti.run_id)
+                )
             if dr_state == DagRunState.RUNNING:
                 return
         except SQLAlchemyError:
-            self.log.exception("Failed to query DagRun state for %s in DagUnpausedDep; falling back to DAG pause check.", ti)
+            self.log.exception(
+                "Failed to query DagRun state for %s in DagUnpausedDep; falling back to DAG pause check.", ti
+            )
 
-        if self._is_dag_paused(ti.dag_id, session):
+        if self._is_dag_paused(ti, session):
             yield self._failing_status(reason=f"Task's DAG '{ti.dag_id}' is paused.")
