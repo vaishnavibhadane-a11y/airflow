@@ -17,10 +17,11 @@
 # under the License.
 from __future__ import annotations
 
-from sqlalchemy import select, inspect
+from sqlalchemy import inspect, select
 
 from airflow.ti_deps.deps.base_ti_dep import BaseTIDep
 from airflow.utils.session import provide_session
+
 
 def _loaded_relationship(ti, name: str):
     """Return ti.<name> if already loaded, else None (never triggers a lazy load)."""
@@ -28,6 +29,7 @@ def _loaded_relationship(ti, name: str):
     if state is None or name in state.unloaded:
         return None
     return getattr(ti, name)
+
 
 class DagUnpausedDep(BaseTIDep):
     """Determines whether a task's DAG is not paused."""
@@ -64,7 +66,9 @@ class DagUnpausedDep(BaseTIDep):
             if dr_state == DagRunState.RUNNING:
                 return
         except SQLAlchemyError:
-            self.log.exception("Failed to query DagRun state for %s in DagUnpausedDep; falling back to DAG pause check.", ti)
+            self.log.exception(
+                "Failed to query DagRun state for %s in DagUnpausedDep; falling back to DAG pause check.", ti
+            )
 
         if self._is_dag_paused(ti, session):
             yield self._failing_status(reason=f"Task's DAG '{ti.dag_id}' is paused.")

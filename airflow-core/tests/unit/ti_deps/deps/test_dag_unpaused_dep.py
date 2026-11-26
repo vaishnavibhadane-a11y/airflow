@@ -31,9 +31,11 @@ from airflow.utils.state import DagRunState
 
 pytestmark = pytest.mark.db_test
 
+
 def _make_ti():
     task = SerializedBaseOperator(task_id="op")
     return TaskInstance(task=task, dag_version_id=mock.MagicMock())
+
 
 @mock.patch.object(DagUnpausedDep, "_is_dag_paused")
 class TestDagUnpausedDep:
@@ -56,6 +58,7 @@ class TestDagUnpausedDep:
         ti = TaskInstance(task=task, dag_version_id=mock.MagicMock())
 
         assert DagUnpausedDep().is_met(ti=ti)
+
 
 class TestDagUnpausedDepLoadedRelationships:
     @pytest.mark.parametrize("is_paused", [True, False])
@@ -81,7 +84,7 @@ class TestDagUnpausedDepLoadedRelationships:
     @mock.patch.object(DagUnpausedDep, "_is_dag_paused")
     def test_running_dag_run_read_from_loaded_relationship(self, mock_is_dag_paused):
         """A loaded RUNNING dag_run short-circuits the dep without querying or checking pause."""
-        mock_is_dag_paused.return_value = True 
+        mock_is_dag_paused.return_value = True
         ti = _make_ti()
         set_committed_value(ti, "dag_run", DagRun(dag_id=ti.dag_id, state=DagRunState.RUNNING))
         session = mock.MagicMock()
@@ -100,5 +103,3 @@ class TestDagUnpausedDepLoadedRelationships:
 
         assert DagUnpausedDep().is_met(ti=ti, session=session) is not is_paused
         session.scalar.assert_not_called()
-    
-        
