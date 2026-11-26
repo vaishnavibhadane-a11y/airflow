@@ -1488,6 +1488,7 @@ class TestDagFileProcessorManager:
 
         with conf_vars({("logging", "dag_processor_log_target"): log_target}):
             manager = DagFileProcessorManager(max_runs=1, processor_timeout=60)
+            manager._get_team_name = mock.Mock(return_value="finance")
             dag_file = DagFileInfo(
                 bundle_name="testing", rel_path=Path("my_dag.py"), bundle_path=Path("/tmp")
             )
@@ -1496,6 +1497,7 @@ class TestDagFileProcessorManager:
 
         _, kwargs = mock_start.call_args
         assert kwargs["subprocess_logs_to_stdout"] is expected_subprocess_logs_to_stdout
+        assert kwargs["team_name"] == "finance"
 
     def test_terminate_orphan_processes_kills_then_closes_processor(self):
         manager = DagFileProcessorManager(max_runs=1)
@@ -1756,6 +1758,7 @@ class TestDagFileProcessorManager:
                     "file": "/opt/airflow/dags/test_dag.py",
                     "bundle_path": "/opt/airflow/dags",
                     "bundle_name": "testing",
+                    "team_name": None,
                     "callback_requests": [],
                     "type": "DagFileParseRequest",
                 },
@@ -1777,6 +1780,7 @@ class TestDagFileProcessorManager:
                     "file": "/opt/airflow/dags/dag_callback_dag.py",
                     "bundle_path": "/opt/airflow/dags",
                     "bundle_name": "testing",
+                    "team_name": None,
                     "callback_requests": [
                         {
                             "filepath": "dag_callback_dag.py",
@@ -1800,7 +1804,11 @@ class TestDagFileProcessorManager:
 
         processor, read_socket = self.mock_processor()
         processor._on_child_started(
-            callbacks, path, bundle_path=Path("/opt/airflow/dags"), bundle_name="testing"
+            callbacks,
+            path,
+            bundle_path=Path("/opt/airflow/dags"),
+            bundle_name="testing",
+            team_name=None,
         )
 
         read_socket.settimeout(0.1)
@@ -2350,6 +2358,7 @@ class TestDagFileProcessorManager:
                     path=Path(dag2_path.bundle_path, dag2_path.rel_path),
                     bundle_path=dag2_path.bundle_path,
                     bundle_name="testing",
+                    team_name=None,
                     dag_file_rel_path=str(dag2_path.rel_path),
                     callbacks=[dag2_req1],
                     selector=mock.ANY,
@@ -2363,6 +2372,7 @@ class TestDagFileProcessorManager:
                     path=Path(dag1_path.bundle_path, dag1_path.rel_path),
                     bundle_path=dag1_path.bundle_path,
                     bundle_name="testing",
+                    team_name=None,
                     dag_file_rel_path=str(dag1_path.rel_path),
                     callbacks=[dag1_req1, dag1_req2],
                     selector=mock.ANY,

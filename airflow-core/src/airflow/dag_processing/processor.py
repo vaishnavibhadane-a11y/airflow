@@ -125,6 +125,8 @@ class DagFileParseRequest(BaseModel):
     bundle_name: str
     """Bundle name for team-specific executor validation."""
 
+    team_name: str | None = None
+
     callback_requests: list[CallbackRequest] = Field(default_factory=list)
     type: Literal["DagFileParseRequest"] = "DagFileParseRequest"
 
@@ -212,6 +214,7 @@ def _parse_file_entrypoint():
     import structlog
 
     from airflow.sdk.execution_time import comms, task_runner
+    from airflow.sdk.execution_time.context import set_current_team_name
 
     # Parse DAG file, send JSON back up!
     comms_decoder = comms.CommsDecoder[ToDagProcessor, ToManager](
@@ -223,6 +226,7 @@ def _parse_file_entrypoint():
         raise RuntimeError(f"Required first message to be a DagFileParseRequest, it was {msg}")
 
     task_runner.SUPERVISOR_COMMS = comms_decoder
+    set_current_team_name(msg.team_name)
     log = structlog.get_logger(logger_name="task")
 
     result = _parse_file(msg, log)
@@ -603,6 +607,7 @@ class DagFileProcessorProcess(WatchedSubprocess, LoggingMixin):
         path: str | os.PathLike[str],
         bundle_path: Path,
         bundle_name: str,
+        team_name: str | None = None,
         dag_file_rel_path: str,
         callbacks: list[CallbackRequest],
         target: Callable[[], None] = _parse_file_entrypoint,
@@ -621,7 +626,7 @@ class DagFileProcessorProcess(WatchedSubprocess, LoggingMixin):
             **kwargs,
         )
         proc.had_callbacks = bool(callbacks)  # Track if this process had callbacks
-        proc._on_child_started(callbacks, path, bundle_path, bundle_name)
+        proc._on_child_started(callbacks, path, bundle_path, bundle_name, team_name)
         return proc
 
     def _on_child_started(
@@ -630,11 +635,13 @@ class DagFileProcessorProcess(WatchedSubprocess, LoggingMixin):
         path: str | os.PathLike[str],
         bundle_path: Path,
         bundle_name: str,
+        team_name: str | None,
     ) -> None:
         msg = DagFileParseRequest(
             file=os.fspath(path),
             bundle_path=bundle_path,
             bundle_name=bundle_name,
+            team_name=team_name,
             callback_requests=callbacks,
         )
         self.send_msg(msg, request_id=0)
