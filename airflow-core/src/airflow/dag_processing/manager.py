@@ -1363,6 +1363,7 @@ class DagFileProcessorManager(LoggingMixin):
             finished.append(file)
             self.handle_parsing_result(file, proc)
 
+        bundle_to_team = self._get_team_names({file.bundle_name for file in finished})
         for file in finished:
             processor = self._processors.pop(file)
             processor.close()
@@ -1372,7 +1373,7 @@ class DagFileProcessorManager(LoggingMixin):
                     {
                         "file_path": file.normalized_file_path_for_stats,
                         "action": "finish",
-                        "team_name": self._get_team_name(file.bundle_name),
+                        "team_name": bundle_to_team.get(file.bundle_name),
                     }
                 ),
             )
