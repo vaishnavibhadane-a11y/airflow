@@ -55,11 +55,6 @@ IGNORE_AIRFLOW_PROVIDER_DEPRECATION_WARNING: tuple[str, ...] = (
     # If the deprecation is postponed, the item should be added to this tuple,
     # and a corresponding Issue should be created on GitHub.
     "providers/google/tests/system/google/cloud/dataproc/example_dataproc_gke.py",
-    "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine.py",
-    "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine_async.py",
-    "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine_job.py",
-    "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine_kueue.py",
-    "providers/google/tests/system/google/cloud/kubernetes_engine/example_kubernetes_engine_resource.py",
     "providers/ibm/mq/tests/system/ibm/mq/example_dag_message_queue_trigger.py",
     # Deprecated Operators/Hooks, which replaced by common.sql Operators/Hooks
 )
