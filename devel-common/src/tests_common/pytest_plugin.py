@@ -84,6 +84,35 @@ assert "airflow" not in sys.modules, (
 capture_warnings_key = pytest.StashKey["CaptureWarningsPlugin"]()
 forbidden_warnings_key = pytest.StashKey["ForbiddenWarningsPlugin"]()
 
+
+@pytest.fixture(params=["traceparent", "x-test-traceparent"])
+def traceparent_header(request):
+    from opentelemetry import propagate
+    from opentelemetry.baggage.propagation import W3CBaggagePropagator
+    from opentelemetry.propagators.composite import CompositePropagator
+    from opentelemetry.propagators.textmap import default_setter
+    from opentelemetry.trace import get_current_span
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    class CustomPropagator(TraceContextTextMapPropagator):
+        _TRACEPARENT_HEADER_NAME = request.param
+
+        def inject(self, carrier, context=None, setter=default_setter):
+            super().inject(carrier, context=context, setter=setter)
+            span = get_current_span(context).get_span_context()
+            if span.is_valid:
+                state = span.trace_state.update("vendor", "orders")
+                setter.set(carrier, "tracestate", state.to_header())
+
+    previous = propagate.get_global_textmap()
+    propagator = TraceContextTextMapPropagator() if request.param == "traceparent" else CustomPropagator()
+    propagate.set_global_textmap(CompositePropagator([propagator, W3CBaggagePropagator()]))
+    try:
+        yield request.param
+    finally:
+        propagate.set_global_textmap(previous)
+
+
 keep_env_variables = "--keep-env-variables" in sys.argv
 
 if not keep_env_variables:

@@ -28,7 +28,7 @@ from unittest.mock import ANY, call
 
 import pendulum
 import pytest
-from opentelemetry import trace as otel_trace
+from opentelemetry import propagate, trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -4387,7 +4387,7 @@ class TestDagRunTracing:
 
         mock_emit.assert_not_called()
 
-    def test_emit_dagrun_span_uses_context_carrier_ids(self, dag_maker, session):
+    def test_emit_dagrun_span_uses_context_carrier_ids(self, dag_maker, session, traceparent_header):
         """The emitted span should inherit trace_id/span_id from the context_carrier."""
         in_mem_exporter = InMemorySpanExporter()
         provider = TracerProvider(id_generator=OverrideableRandomIdGenerator())
@@ -4411,7 +4411,8 @@ class TestDagRunTracing:
         span = spans[0]
 
         # Decode the expected trace_id/span_id from the stored context_carrier
-        ctx = TraceContextTextMapPropagator().extract(dr.context_carrier)
+        assert traceparent_header in dr.context_carrier
+        ctx = propagate.extract(dr.context_carrier)
         stored_span = otel_trace.get_current_span(context=ctx)
         stored_ctx = stored_span.get_span_context()
 
@@ -4466,7 +4467,7 @@ class TestDagRunTracing:
         assert attrs["airflow.dag_run.run_id"] == dr.run_id
         assert attrs["airflow.dag_run.run_type"] == str(dr.run_type)
 
-    @pytest.mark.parametrize("carrier_value", [None, {}])
+    @pytest.mark.parametrize("carrier_value", [None, {}, {"baggage": "batch=orders"}])
     def test_emit_dagrun_span_with_none_or_empty_carrier(self, dag_maker, session, carrier_value):
         """_emit_dagrun_span should emit a root span when context_carrier is None or empty.
 
@@ -4499,6 +4500,7 @@ class TestDagRunTracing:
         if isinstance(carrier_value, dict):
             assert len(spans) == 1
             assert spans[0].name == f"dag_run.{dr.dag_id}"
+            assert spans[0].context.is_valid
         else:
             assert len(spans) == 0
 
@@ -4533,7 +4535,6 @@ class TestDagRunTracing:
     @pytest.mark.db_test
     def test_context_carrier_includes_detail_level_from_conf(self, dag_maker):
         """DagRun created with TASK_SPAN_DETAIL_LEVEL_KEY in conf should encode the level in trace state."""
-        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
         from airflow._shared.observability.traces import (
             TASK_SPAN_DETAIL_LEVEL_KEY,

@@ -38,14 +38,13 @@ import lazy_object_proxy
 import structlog
 from opentelemetry import trace
 from opentelemetry.trace import INVALID_SPAN, Status, StatusCode
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import AwareDatetime, ConfigDict, Field, JsonValue, TypeAdapter
 from structlog.contextvars import bind_contextvars
 
 from airflow.dag_processing.bundles.base import BaseDagBundle, BundleVersionLock
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.sdk._shared.observability.metrics import stats
-from airflow.sdk._shared.observability.traces import get_task_span_detail_level
+from airflow.sdk._shared.observability.traces import get_task_span_detail_level, use_carrier_context
 from airflow.sdk._shared.template_rendering import truncate_rendered_value
 from airflow.sdk.api.client import get_hostname, getuser
 from airflow.sdk.api.datamodels._generated import (
@@ -202,14 +201,11 @@ class detail_span:
 
 @contextmanager
 def _make_task_span(msg: StartupDetails):
-    parent_context = (
-        TraceContextTextMapPropagator().extract(msg.ti.context_carrier) if msg.ti.context_carrier else None
-    )
     ti = msg.ti
     span_name = f"worker.{ti.task_id}"
     if ti.map_index is not None and ti.map_index >= 0:
         span_name += f"[{ti.map_index}]"
-    with tracer.start_as_current_span(span_name, context=parent_context) as span:
+    with use_carrier_context(ti.context_carrier), tracer.start_as_current_span(span_name) as span:
         span.set_attributes(
             {
                 "airflow.dag_id": ti.dag_id,

@@ -46,6 +46,7 @@ import httpx
 import msgspec
 import psutil
 import structlog
+from opentelemetry import context as otel_context, propagate, trace
 from pydantic import BaseModel, TypeAdapter
 
 from airflow.sdk._shared.logging.structlog import reconfigure_logger
@@ -160,10 +161,6 @@ try:
 except ImportError:
     send_fds = None  # type: ignore[assignment]
 
-from opentelemetry import context as otel_context, trace
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
-_trace_propagator = TraceContextTextMapPropagator()
 
 if TYPE_CHECKING:
     from structlog.typing import FilteringBoundLogger, WrappedLogger
@@ -938,7 +935,7 @@ class WatchedSubprocess:
             token = None
             try:
                 if request.context_carrier:
-                    ctx = _trace_propagator.extract(request.context_carrier)
+                    ctx = propagate.extract(request.context_carrier, context=otel_context.Context())
                     token = otel_context.attach(ctx)
                 self._handle_request(msg, log, request.id)
             except ServerResponseError as e:

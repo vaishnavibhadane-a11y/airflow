@@ -28,7 +28,8 @@ from fastapi import Request, status
 from fastapi.params import Security as SecurityParam
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from opentelemetry import context as otel_context, propagate as otel_propagate
+from opentelemetry import context as otel_context, propagate as otel_propagate, trace
+from opentelemetry.propagators.composite import CompositePropagator
 from sqlalchemy.exc import SQLAlchemyError
 
 from airflow.api_fastapi.execution_api.app import (
@@ -334,6 +335,18 @@ class TestTraceContextPropagation:
     @staticmethod
     def _make_request() -> Request:
         return Request({"type": "http", "headers": []})
+
+    @pytest.mark.asyncio
+    async def test_disabled_propagation_attaches_empty_context(self, monkeypatch):
+        monkeypatch.setattr(otel_propagate, "get_global_textmap", lambda: CompositePropagator([]))
+        previous = otel_context.get_current()
+        gen = _extract_w3c_trace_context(self._make_request(), dependency_solver="fastapi")
+        await gen.asend(None)
+        try:
+            assert trace.get_current_span() is trace.INVALID_SPAN
+        finally:
+            await gen.aclose()
+        assert otel_context.get_current() is previous
 
     @pytest.mark.asyncio
     async def test_detach_runs_on_same_task_aclose(self):

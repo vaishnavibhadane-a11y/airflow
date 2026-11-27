@@ -35,7 +35,7 @@ from unittest.mock import call, patch
 import pandas as pd
 import pytest
 import structlog
-from opentelemetry import trace
+from opentelemetry import baggage, propagate, trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -591,7 +591,7 @@ def test_run_does_not_signal_fail_closed_for_non_failed_states(
     assert getattr(runtime_ti, "_terminal_state_send_failed", False) is should_fail_closed
 
 
-def test_task_span_is_child_of_dag_run_span(make_ti_context):
+def test_task_span_is_child_of_dag_run_span(make_ti_context, traceparent_header):
     """Full trace hierarchy: dag_run → task_run.my_task (API server) → worker.my_task (task runner)."""
     # Single provider shared by all spans so contexts are compatible.
     in_mem_exporter = InMemorySpanExporter()
@@ -602,18 +602,19 @@ def test_task_span_is_child_of_dag_run_span(make_ti_context):
     dag_run_tracer = provider.get_tracer("dag_run")
     with dag_run_tracer.start_as_current_span("dag_run.test_dag") as dag_run_span:
         dag_run_carrier: dict[str, str] = {}
-        TraceContextTextMapPropagator().inject(dag_run_carrier)
+        propagate.inject(dag_run_carrier, context=baggage.set_baggage("batch", "orders"))
         dag_run_span_ctx = dag_run_span.get_span_context()
 
     # Step 2: derive the parent task span carrier (child of dag run), as the scheduler does.
     ti_model_tracer = provider.get_tracer("airflow.models.taskinstance")
-    with mock.patch("airflow.models.taskinstance.tracer", ti_model_tracer):
+    with mock.patch("airflow._shared.observability.traces.tracer", ti_model_tracer):
         ti_carrier = new_task_run_carrier(dag_run_carrier)
 
+    assert traceparent_header in ti_carrier
+    assert ti_carrier["baggage"] == "batch=orders"
+
     # Extract the parent task span context (the stable span ID stored in ti_carrier).
-    parent_task_span_ctx = trace.get_current_span(
-        context=TraceContextTextMapPropagator().extract(ti_carrier)
-    ).get_span_context()
+    parent_task_span_ctx = trace.get_current_span(context=propagate.extract(ti_carrier)).get_span_context()
 
     # Step 3: build StartupDetails with ti.context_carrier = ti_carrier.
     what = StartupDetails(
@@ -637,8 +638,11 @@ def test_task_span_is_child_of_dag_run_span(make_ti_context):
     # Step 4: emit the worker span (task runner side).
     task_runner_tracer = provider.get_tracer("airflow.sdk.execution_time.task_runner")
     with mock.patch("airflow.sdk.execution_time.task_runner.tracer", task_runner_tracer):
-        with _make_task_span(what):
-            pass
+        with _make_task_span(what) as span:
+            expected_vendor = None if traceparent_header == "traceparent" else "orders"
+            assert span.get_span_context().trace_state.get("vendor") == expected_vendor
+            assert baggage.get_baggage("batch") == "orders"
+        assert baggage.get_baggage("batch") is None
 
     # Step 5: emit the parent task span (API server side, as happens on task completion).
     mock_ti = mock.MagicMock()

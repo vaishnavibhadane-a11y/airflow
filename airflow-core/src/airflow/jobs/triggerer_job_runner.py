@@ -41,13 +41,13 @@ import greenback
 import structlog
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import BaseModel, Field, TypeAdapter
 from sqlalchemy import func, select
 from structlog.contextvars import bind_contextvars as bind_log_contextvars
 
 from airflow._shared.module_loading import import_string
 from airflow._shared.observability.metrics import stats
+from airflow._shared.observability.traces import use_carrier_context
 from airflow._shared.timezones import timezone
 from airflow.configuration import conf
 from airflow.exceptions import TaskNotFound
@@ -135,7 +135,6 @@ from airflow.utils.log.logging_mixin import LoggingMixin
 from airflow.utils.session import create_session, provide_session
 
 if TYPE_CHECKING:
-    from opentelemetry.util._decorator import _AgnosticContextManager
     from sqlalchemy.orm import Session
     from structlog.typing import FilteringBoundLogger, WrappedLogger
 
@@ -153,12 +152,8 @@ _USER_ACTION_CANCEL_MSG = "__airflow_user_action__"
 _ON_CANCEL_TIMEOUT: int = conf.getint("triggerer", "on_kill_timeout", fallback=30)
 
 
-def _make_trigger_span(
-    ti: TaskInstanceDTO | None, trigger_id: int, name: str
-) -> _AgnosticContextManager[trace.Span]:
-    parent_context = (
-        TraceContextTextMapPropagator().extract(ti.context_carrier) if ti and ti.context_carrier else None
-    )
+@contextmanager
+def _make_trigger_span(ti: TaskInstanceDTO | None, trigger_id: int, name: str) -> Iterator[trace.Span]:
     attributes: dict[str, str | int] = {
         "airflow.trigger.name": name,
     }
@@ -176,7 +171,11 @@ def _make_trigger_span(
         }
     else:
         span_name = f"trigger.{name}"
-    return tracer.start_as_current_span(span_name, attributes=attributes, context=parent_context)
+    with (
+        use_carrier_context(ti.context_carrier if ti else None),
+        tracer.start_as_current_span(span_name, attributes=attributes) as span,
+    ):
+        yield span
 
 
 __all__ = [

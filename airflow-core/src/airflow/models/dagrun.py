@@ -31,7 +31,6 @@ import structlog
 from opentelemetry import trace
 from opentelemetry.context import context
 from opentelemetry.trace import StatusCode
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from sqlalchemy import (
     JSON,
     Enum,
@@ -74,6 +73,7 @@ from sqlalchemy.sql.functions import coalesce
 from airflow._shared.observability.metrics import stats
 from airflow._shared.observability.traces import (
     TASK_SPAN_DETAIL_LEVEL_KEY,
+    extract_carrier_context,
     new_dagrun_trace_carrier,
     override_ids,
 )
@@ -1107,7 +1107,7 @@ class DagRun(Base, LoggingMixin):
         if not isinstance(self.context_carrier, dict):
             return
 
-        ctx = TraceContextTextMapPropagator().extract(self.context_carrier)
+        ctx = extract_carrier_context(self.context_carrier)
         span = trace.get_current_span(context=ctx)
         span_context = span.get_span_context()
 

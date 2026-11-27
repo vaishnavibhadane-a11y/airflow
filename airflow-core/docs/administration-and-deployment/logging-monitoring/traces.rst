@@ -62,6 +62,12 @@ Add the following lines to your configuration file e.g. ``airflow.cfg``
     See the OpenTelemetry `exporter protocol specification <https://opentelemetry.io/docs/specs/otel/protocol/exporter/#configuration-options>`_  and
     `SDK environment variable documentation <https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/#periodic-exporting-metricreader>`_ for more information.
 
+Airflow uses the global OpenTelemetry propagator to pass context between its components.
+To select propagators, set ``OTEL_PROPAGATORS`` in the environment of each component,
+including workers. For example, ``tracecontext,baggage`` carries W3C trace context and baggage.
+When changing formats, make sure the configured propagators can read the carriers of
+Dag runs that are still in progress.
+
 Adding Custom Spans in Tasks
 -----------------------------
 

@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import pytest
-from opentelemetry import trace
+from opentelemetry import baggage, context, propagate, trace
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
+from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import (
     ALWAYS_OFF,
@@ -35,12 +37,34 @@ from airflow_shared.observability.traces import (
     build_trace_state_entries,
     get_task_span_detail_level,
     new_dagrun_trace_carrier,
+    new_task_run_carrier,
+    use_carrier_context,
 )
 
 
 def _carrier_is_sampled(carrier: dict[str, str]) -> bool:
     ctx = TraceContextTextMapPropagator().extract(carrier)
     return trace.get_current_span(ctx).get_span_context().trace_flags.sampled
+
+
+def test_empty_dag_carrier_excludes_ambient_baggage(monkeypatch):
+    monkeypatch.setattr(propagate, "get_global_textmap", W3CBaggagePropagator)
+    carrier = new_dagrun_trace_carrier()
+    assert carrier == {}
+    token = context.attach(baggage.set_baggage("batch", "other-run"))
+    try:
+        assert new_task_run_carrier(carrier) == {}
+    finally:
+        context.detach(token)
+
+
+@pytest.mark.parametrize("carrier", [{}, {"baggage": "batch=orders"}])
+def test_disabled_propagation_ignores_existing_carrier(monkeypatch, carrier):
+    monkeypatch.setattr(propagate, "get_global_textmap", lambda: CompositePropagator([]))
+    with TracerProvider().get_tracer("test").start_as_current_span("caller") as caller:
+        with use_carrier_context(carrier):
+            assert not trace.get_current_span().get_span_context().is_valid
+        assert trace.get_current_span() is caller
 
 
 class TestBuildTraceStateEntries:

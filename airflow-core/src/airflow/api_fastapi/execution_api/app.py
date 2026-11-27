@@ -268,7 +268,7 @@ async def _extract_w3c_trace_context(
     if dependency_solver != "fastapi":
         yield
         return
-    ctx = otel_propagate.extract(request.headers)
+    ctx = otel_propagate.extract(request.headers, context=otel_context.Context())
     attached_in = asyncio.current_task()
     token = otel_context.attach(ctx)
     try:

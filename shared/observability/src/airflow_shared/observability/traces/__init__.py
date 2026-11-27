@@ -19,18 +19,18 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING
 
-from opentelemetry import context, trace
+from opentelemetry import context, propagate, trace
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.sdk.trace.sampling import Decision
 from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, TraceFlags, TraceState
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 if TYPE_CHECKING:
     from configparser import ConfigParser
@@ -46,13 +46,13 @@ class OverrideableRandomIdGenerator(RandomIdGenerator):
 
     def generate_span_id(self):
         override = context.get_value(OVERRIDE_SPAN_ID_KEY)
-        if override is not None:
+        if override:
             return override
         return super().generate_span_id()
 
     def generate_trace_id(self):
         override = context.get_value(OVERRIDE_TRACE_ID_KEY)
-        if override is not None:
+        if override:
             return override
         return super().generate_trace_id()
 
@@ -63,12 +63,12 @@ DEFAULT_TASK_SPAN_DETAIL_LEVEL = 1
 
 def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> dict[str, str]:
     """
-    Generate a fresh W3C traceparent carrier without creating a recordable span.
+    Generate a fresh trace carrier without creating a recordable span.
 
     The SAMPLED flag is set from an honest *root* sampling decision made by the
     configured tracer provider's sampler (driven by ``OTEL_TRACES_SAMPLER`` /
     ``OTEL_TRACES_SAMPLER_ARG``), rather than being hardcoded. This makes the
-    carrier the single head-sampling decision point for a DAG run: every
+    carrier the single head-sampling decision point for a Dag run: every
     downstream span (dag_run, task_run, worker) rides on this flag.
 
     ``attributes`` are forwarded to the sampler as ``should_sample`` attributes so
@@ -112,19 +112,37 @@ def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> di
     )
     ctx = trace.set_span_in_context(NonRecordingSpan(span_ctx))
     carrier: dict[str, str] = {}
-    TraceContextTextMapPropagator().inject(carrier, context=ctx)
+    propagate.inject(carrier, context=ctx)
     return carrier
+
+
+def extract_carrier_context(carrier: dict[str, str]) -> context.Context:
+    # An empty propagator chain returns its input context (OTEL_PROPAGATORS=none).
+    return propagate.extract(carrier, context=context.Context())
 
 
 def new_task_run_carrier(dag_run_context_carrier):
     parent_context = (
-        TraceContextTextMapPropagator().extract(dag_run_context_carrier) if dag_run_context_carrier else None
+        extract_carrier_context(dag_run_context_carrier) if dag_run_context_carrier is not None else None
     )
     span = tracer.start_span("notused", context=parent_context)  # intentionally never closed
-    new_ctx = trace.set_span_in_context(span)
+    new_ctx = trace.set_span_in_context(span, context=parent_context)
     carrier: dict[str, str] = {}
-    TraceContextTextMapPropagator().inject(carrier, context=new_ctx)
+    propagate.inject(carrier, context=new_ctx)
     return carrier
+
+
+@contextmanager
+def use_carrier_context(carrier: dict[str, str] | None) -> Iterator[None]:
+    """Make the extracted context, including baggage, current for the duration of the work."""
+    if carrier is None:
+        yield
+        return
+    token = context.attach(extract_carrier_context(carrier))
+    try:
+        yield
+    finally:
+        context.detach(token)
 
 
 def build_trace_state_entries(task_span_detail_level) -> list[tuple[str, str]]:

@@ -57,7 +57,7 @@ from uuid6 import uuid7
 from airflow.executors.workloads import BundleInfo
 from airflow.sdk import DAG, BaseOperator, timezone
 from airflow.sdk.api import client as sdk_client
-from airflow.sdk.api.client import ServerResponseError
+from airflow.sdk.api.client import ServerResponseError, inject_trace_context
 from airflow.sdk.api.datamodels._generated import (
     AssetEventResponse,
     AssetProfile,
@@ -4568,7 +4568,7 @@ class TestChildExecMain:
                 s.close()
 
 
-def test_ipc_trace_context_propagation(mocker):
+def test_ipc_trace_context_propagation(mocker, traceparent_header):
     """Full IPC propagation chain: _make_frame injects the active span; handle_requests restores it."""
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))
@@ -4580,7 +4580,7 @@ def test_ipc_trace_context_propagation(mocker):
         expected_span_id = span.get_span_context().span_id
 
     assert frame.context_carrier is not None
-    assert f"{expected_span_id:016x}" in frame.context_carrier.get("traceparent", "")
+    assert f"{expected_span_id:016x}" in frame.context_carrier.get(traceparent_header, "")
 
     # Supervisor side: handle_requests extracts and restores the context before dispatch.
     # Capture the active span from inside the client call — exercises the full dispatch path.
@@ -4596,6 +4596,9 @@ def test_ipc_trace_context_propagation(mocker):
     captured: list[int] = []
 
     def capture_on_get(key):
+        request = httpx.Request("GET", "http://execution.test/variables/k")
+        inject_trace_context(request)
+        assert request.headers[traceparent_header] == frame.context_carrier[traceparent_header]
         captured.append(get_current_span().get_span_context().span_id)
         return VariableResult(key=key, value="v")
 
