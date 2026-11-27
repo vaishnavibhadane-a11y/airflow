@@ -140,6 +140,24 @@ class TestExecutableBundleImporter:
         assert load.pool == "io"
         assert dag.tags == {"go"}
 
+    def test_task_ids_that_are_not_python_identifiers(self, tmp_path):
+        bundle = make_bundle(
+            tmp_path / "b",
+            MANIFEST_HEAD + "dags:\n  d:\n    tasks: [extract-data, load.data, class, ok_task]\n"
+            "    dependencies: {load.data: [extract-data], class: [load.data], ok_task: [class]}\n",
+        )
+        result = import_file(ExecutableBundleImporter(), bundle)
+
+        assert result.success, result.errors
+        (dag,) = result.dags
+        assert sorted(dag.task_ids) == ["class", "extract-data", "load.data", "ok_task"]
+        assert all(type(task).__name__ == "_StubOperator" for task in dag.tasks)
+        assert all(task.queue == "golang" for task in dag.tasks)
+        assert dag.get_task("load.data").upstream_task_ids == {"extract-data"}
+        assert dag.get_task("class").upstream_task_ids == {"load.data"}
+        assert dag.get_task("ok_task").upstream_task_ids == {"class"}
+        dag.validate()
+
     def test_tasks_are_stubs(self, tmp_path):
         bundle = make_bundle(tmp_path / "b", MANIFEST_HEAD + "dags:\n  d:\n    tasks: [a]\n")
         (dag,) = import_file(ExecutableBundleImporter(), bundle).dags

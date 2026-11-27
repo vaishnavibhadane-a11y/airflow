@@ -195,7 +195,7 @@ class DagImporterRegistry:
         except AirflowConfigException:
             log.exception(
                 "Invalid value for [dag_processor] enable_lang_sdk_importers; "
-+               "language-SDK importers stay disabled. Use True or False."
+                "language-SDK importers stay disabled. Use True or False."
             )
             lang_sdk_enabled = False
         if lang_sdk_enabled:
