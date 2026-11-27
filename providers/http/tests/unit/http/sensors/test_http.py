@@ -365,22 +365,34 @@ class TestHttpSensorAsync:
         task.execute({})
         assert not mock_defer.called
 
-    @mock.patch(
-        "airflow.providers.http.sensors.http.HttpSensor.poke",
-        return_value=False,
+    @pytest.mark.parametrize(
+        ("allowlist", "expected"),
+        [
+            pytest.param(None, ("404",), id="default"),
+            pytest.param(["503"], ("503",), id="custom"),
+            pytest.param([], (), id="empty"),
+        ],
     )
-    def test_execute_is_deferred(self, mock_poke):
+    @mock.patch("airflow.providers.http.sensors.http.HttpSensor.poke", autospec=True, return_value=False)
+    def test_execute_is_deferred(self, mock_poke, allowlist, expected):
         """
         Asserts that a task is deferred and a HttpTrigger will be fired
         when the HttpSensor is executed in deferrable mode.
         """
 
-        task = HttpSensor(task_id="run_now", endpoint="test-endpoint", deferrable=True)
+        task = HttpSensor(
+            task_id="run_now",
+            endpoint="test-endpoint",
+            deferrable=True,
+            response_error_codes_allowlist=allowlist,
+        )
 
         with pytest.raises(TaskDeferred) as exc:
             task.execute({})
 
         assert isinstance(exc.value.trigger, HttpSensorTrigger), "Trigger is not a HttpTrigger"
+        _, kwargs = exc.value.trigger.serialize()
+        assert tuple(kwargs["response_error_codes_allowlist"]) == expected
 
     @mock.patch("airflow.providers.http.sensors.http.HttpSensor.defer")
     @mock.patch(
