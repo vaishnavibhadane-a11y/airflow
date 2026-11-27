@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 
 from google.api_core.exceptions import GoogleAPICallError
 from google.api_core.gapic_v1.method import DEFAULT, _MethodDefault
-from google.cloud.aiplatform_v1beta1.types import FeatureViewDataFormat
 
 from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.vertex_ai.feature_store import FeatureStoreHook
@@ -98,6 +97,8 @@ class SyncFeatureViewOperator(GoogleCloudBaseOperator):
 
     def execute(self, context: Context) -> str:
         """Execute the feature view sync operation."""
+        from google.cloud.aiplatform_v1beta1.types import FeatureViewDataFormat
+        
         self.hook = FeatureStoreHook(
             gcp_conn_id=self.gcp_conn_id,
             impersonation_chain=self.impersonation_chain,

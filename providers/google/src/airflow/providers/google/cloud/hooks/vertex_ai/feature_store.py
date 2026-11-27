@@ -24,10 +24,6 @@ from typing import (
 )
 
 from google.api_core.gapic_v1.method import DEFAULT, _MethodDefault
-from google.cloud.aiplatform_v1beta1 import (
-    FeatureOnlineStoreAdminServiceClient,
-    FeatureOnlineStoreServiceClient,
-)
 
 from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.common.consts import CLIENT_INFO
@@ -36,6 +32,10 @@ from airflow.providers.google.common.hooks.base_google import PROVIDE_PROJECT_ID
 if TYPE_CHECKING:
     from google.api_core.operation import Operation
     from google.api_core.retry import Retry
+    from google.cloud.aiplatform_v1beta1 import (
+        FeatureOnlineStoreAdminServiceClient,
+        FeatureOnlineStoreServiceClient,
+    )
     from google.cloud.aiplatform_v1beta1.types import (
         FeatureOnlineStore,
         FeatureView,
@@ -90,6 +90,8 @@ class FeatureStoreHook(GoogleBaseHook):
             If provided and not 'global', the client will be configured to use the
             region-specific API endpoint.
         """
+        from google.cloud.aiplatform_v1beta1 import FeatureOnlineStoreAdminServiceClient
+
         return FeatureOnlineStoreAdminServiceClient(
             credentials=self.get_credentials(),
             client_info=CLIENT_INFO,
@@ -101,6 +103,8 @@ class FeatureStoreHook(GoogleBaseHook):
         location: str | None = None,
         custom_endpoint: str | None = None,
     ) -> FeatureOnlineStoreServiceClient:
+        from google.cloud.aiplatform_v1beta1 import FeatureOnlineStoreServiceClient
+        
         return FeatureOnlineStoreServiceClient(
             credentials=self.get_credentials(),
             client_info=CLIENT_INFO,
