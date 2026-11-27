@@ -49,8 +49,6 @@ from tests_common.test_utils.markers import skip_if_force_lowest_dependencies_ma
 pytestmark = pytest.mark.db_test
 _ORIGINAL_THREAD_START = threading.Thread.start
 
-# Mock patching doesn't work across process boundaries with 'spawn' (default on macOS)
-# or 'forkserver' (default on Linux with Python 3.14+).
 skip_non_fork_mp_start = pytest.mark.skipif(
     multiprocessing.get_start_method() != "fork",
     reason="mock patching in test doesn't work with non-fork multiprocessing start methods",
@@ -530,8 +528,6 @@ class TestLocalExecutorCallbackSupport:
         proc.close.assert_called_once()
 
     def test_end_drains_result_queue_to_avoid_join_deadlock(self):
-        """Verify end() drains a full result_queue pipe so a blocked worker can exit."""
-
         def _blocked_writer_worker(result_q):
             payload = "x" * 4096
             for i in range(40):
@@ -612,7 +608,6 @@ class TestLocalExecutorCallbackSupport:
         assert workload.key not in executor.queued_tasks
 
     def test_put_workload_drains_results_while_put_is_blocked(self):
-        """A put blocked on a full activity pipe must not stop the result queue from being drained."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
@@ -634,7 +629,6 @@ class TestLocalExecutorCallbackSupport:
         assert drained_during_put.is_set()
 
     def test_put_workload_keeps_draining_until_put_completes_when_interrupted(self):
-        """An interruption during a blocked put must not abandon the writer that end() would queue behind."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
@@ -663,7 +657,6 @@ class TestLocalExecutorCallbackSupport:
 
     @mock.patch.object(threading.Thread, "start", autospec=True)
     def test_put_workload_keeps_draining_when_interrupted_while_starting_the_writer(self, mock_start):
-        """An interruption raised while the writer is starting must not skip the drain either."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor.workers = {1: mock.Mock(spec=multiprocessing.Process, **{"is_alive.return_value": True})}
@@ -694,7 +687,6 @@ class TestLocalExecutorCallbackSupport:
         assert drains
 
     def test_put_workload_reraises_interruption_when_no_worker_can_take_the_put(self):
-        """Without a live worker the blocked write can never complete, so the interruption is re-raised."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor.workers = {}
@@ -734,7 +726,6 @@ class TestLocalExecutorCallbackSupport:
         ],
     )
     def test_process_workloads_undoes_dispatch_when_put_fails(self, earlier_dispatches, still_running):
-        """A failed put undoes only its own dispatch, so an earlier dispatch of the same key stays running."""
         executor = LocalExecutor(parallelism=1)
         executor.workers = {}
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
@@ -756,7 +747,6 @@ class TestLocalExecutorCallbackSupport:
         assert executor._unread_messages.value == 0
 
     def test_process_workloads_counts_workload_before_put(self):
-        """A worker decrements the count when it takes the message, so it must be counted first."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor._read_results = mock.MagicMock(spec=executor._read_results)
@@ -774,7 +764,6 @@ class TestLocalExecutorCallbackSupport:
         assert counted_at_put == [1]
 
     def test_put_workload_spawns_workers_up_to_parallelism_while_one_is_busy(self):
-        """A busy worker must not stop more workers from being spawned while a put is blocked."""
         executor = LocalExecutor(parallelism=2)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor._read_results = mock.MagicMock(spec=executor._read_results)
@@ -797,7 +786,6 @@ class TestLocalExecutorCallbackSupport:
         assert second_worker_started.is_set()
 
     def test_put_workload_spawns_a_worker_when_none_is_alive(self):
-        """With no live worker the blocked put can never complete, so workers are spawned while it waits."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor._read_results = mock.MagicMock(spec=executor._read_results)
@@ -816,7 +804,6 @@ class TestLocalExecutorCallbackSupport:
         assert worker_started.is_set()
 
     def test_process_workloads_registers_running_before_put(self):
-        """A result read while the put is in flight is dropped unless the key is already running."""
         executor = LocalExecutor(parallelism=1)
         executor.activity_queue = mock.MagicMock(spec=SimpleQueueType)
         executor._read_results = mock.MagicMock(spec=executor._read_results)

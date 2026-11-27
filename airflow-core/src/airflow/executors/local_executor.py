@@ -189,18 +189,12 @@ class LocalExecutor(BaseExecutor):
             # Nothing to do. Future enhancement if someone wants: shut down workers that have been idle for N
             # seconds
             return
-
-        # If we're using spawn in multiprocessing (default on macOS now) to start tasks, this can get called a
-        # via `sync()` a few times before the spawned process actually starts picking up messages. Try not to
-        # create too much
         if num_outstanding and len(self.workers) < self.parallelism:
             if self.is_mp_using_fork:
-                # This creates the maximum number of worker processes at once
-                # to minimize gc freeze/unfreeze cycles when using fork in multiprocessing
+                # Creates the maximum number of worker processes.
                 self._spawn_workers_with_gc_freeze(self.parallelism - len(self.workers))
             else:
-                # This only creates one worker, which is fine as we call this directly after putting a message on
-                # activity_queue in execute_async when using spawn in multiprocessing
+                # creates only one worker.
                 self._spawn_worker()
 
     def _spawn_worker(self):
@@ -258,18 +252,12 @@ class LocalExecutor(BaseExecutor):
             "Shutting down LocalExecutor"
             "; waiting for running tasks to finish.  Signal again if you don't want to wait."
         )
-
-        # We can't tell which proc will pick which close message up, so we send all the messages, and then
-        # wait on all the procs
-
+        # sending all the messages, and wait
         for proc in self.workers.values():
-            # Send the shutdown message once for each alive worker
             if proc.is_alive():
                 self.activity_queue.put(None)
 
-        # To prevent deadlock, we should consume results from result_queue while waiting for processes to join.
-        # Otherwise, a worker blocked on putting results into a full result_queue pipe will never exit,
-        # and an unbounded proc.join() will hang the scheduler indefinitely.
+        # remove result_queue while joining workers so full pipe doesn't block worker's exit.
         try:
             for proc in self.workers.values():
                 while proc.is_alive():
@@ -342,15 +330,7 @@ class LocalExecutor(BaseExecutor):
             self._unread_messages.value -= 1
 
     def _put_workload(self, workload: ExecutorWorkload) -> BaseException | None:
-        """
-        Put ``workload`` on the activity queue while continuing to drain the result queue.
-
-        The put blocks while the activity pipe is full. If the workers are at the same time blocked
-        writing to a full result pipe, a put on this thread alone would never return, so it runs on a
-        helper thread while this thread keeps reading results.
-
-        :return: the error the put itself raised, in which case the workload was not sent.
-        """
+        # Read results while joining workers to avoid blocking on a full result pipe.
         put_errors: list[BaseException] = []
 
         def _put() -> None:
@@ -365,16 +345,12 @@ class LocalExecutor(BaseExecutor):
             putter.join(timeout=0.05)
             while putter.is_alive():
                 if sum(proc.is_alive() for proc in self.workers.values()) < self.parallelism:
-                    # Only a live worker can take the pending write, and workers are otherwise only
-                    # spawned or replaced after the batch: with spawn there are none before the first one,
-                    # and each call starts just one, so a single busy worker must not stop the rest.
+                    # ensure only a live worker can take the pending write
                     self._check_workers()
                 self._read_results()
                 putter.join(timeout=0.05)
         except BaseException:
-            # end() sends a shutdown message on the same pipe for each live worker, so an interruption
-            # (SIGTERM raises SystemExit here) must not leave this writer blocked behind a full result
-            # pipe. Without a live worker nothing can take the pending write, and end() sends nothing.
+            # Keep draining while workers are alive so end() shutdown sentinels don't stall on a full pipe.
             while putter.is_alive() and any(proc.is_alive() for proc in self.workers.values()):
                 self._read_results()
                 putter.join(timeout=0.05)
