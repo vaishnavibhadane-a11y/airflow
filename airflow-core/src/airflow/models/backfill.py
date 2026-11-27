@@ -123,6 +123,7 @@ class InvalidBackfillConf(AirflowException):
     :meta private:
     """
 
+
 class InvalidBackfillTaskIds(AirflowException):
     """
     Raised when the provided ``task_ids`` are empty or do not match any tasks in the DAG.
@@ -317,9 +318,7 @@ def _validate_backfill_params(
             raise InvalidBackfillTaskIds("task_ids cannot be empty.")
         unknown_tasks = sorted(set(task_ids) - set(dag.task_dict.keys()))
         if unknown_tasks:
-            raise InvalidBackfillTaskIds(
-                f"Task IDs {unknown_tasks} were not found in Dag '{dag.dag_id}'."
-            )
+            raise InvalidBackfillTaskIds(f"Task IDs {unknown_tasks} were not found in Dag '{dag.dag_id}'.")
         tasks_to_check = [dag.task_dict[tid] for tid in task_ids]
     else:
         tasks_to_check = list(dag.tasks)
@@ -408,7 +407,7 @@ def _create_backfill_dag_run_non_partitioned(
     triggering_user_name: str | None,
     run_on_latest_version: bool,
     session: Session,
-    task_ids: list[str] | None = None
+    task_ids: list[str] | None = None,
 ) -> None:
     from airflow.models.dagrun import DagRun
 
@@ -698,12 +697,7 @@ def _create_backfill(
             )
 
         _validate_backfill_params(
-            dag,
-            reverse,
-            from_date,
-            to_date,
-            reprocess_behavior,
-            dag_run_conf,
+            dag, reverse, from_date, to_date, reprocess_behavior, dag_run_conf, task_ids=task_ids
         )
 
         dagrun_info_list = _get_info_list(

@@ -2381,3 +2381,57 @@ class TestTriggerRuleUpstreamCountMemo:
         assert evolved.upstream_task_id_counts is dep_context.upstream_task_id_counts
         evolved.upstream_task_id_counts[("d", "r", frozenset({"u2"}))] = [("u2", 1)]
         assert ("d", "r", frozenset({"u2"})) in dep_context.upstream_task_id_counts
+
+
+class TestSubsetBackfillTriggerRuleDep:
+    def test_ignores_skipped_unselected_upstream_and_enforces_selected_upstream(self, dag_maker, session):
+        """
+        In a subset backfill [t2, t3] on t1 >> t2 >> t3:
+        - t2 passes TriggerRuleDep even when t1 is SKIPPED (outside subset).
+        - t3 is blocked while t2 is not finished, and passes once t2 succeeds.
+        """
+        from airflow._shared.timezones import timezone
+        from airflow.models.backfill import Backfill
+        from airflow.providers.standard.operators.python import PythonOperator
+
+        with dag_maker(schedule="@daily", session=session, serialized=True) as dag:
+            t1 = PythonOperator(task_id="t1", python_callable=print)
+            t2 = PythonOperator(task_id="t2", python_callable=print)
+            t3 = PythonOperator(task_id="t3", python_callable=print)
+            t1 >> t2 >> t3
+
+        logical_date = timezone.datetime(2026, 1, 5)
+        backfill = Backfill(
+            dag_id=dag.dag_id,
+            from_date=logical_date,
+            to_date=logical_date,
+            max_active_runs=1,
+            task_ids=["t2", "t3"],
+        )
+        session.add(backfill)
+        session.flush()
+
+        dr = dag_maker.create_dagrun(logical_date=logical_date, session=session)
+        dr.backfill_id = backfill.id
+        session.flush()
+
+        ser = dag_maker.serialized_dag
+        ti1 = dr.get_task_instance("t1", session=session)
+        ti2 = dr.get_task_instance("t2", session=session)
+        ti3 = dr.get_task_instance("t3", session=session)
+        ti1.task = ser.get_task("t1")
+        ti2.task = ser.get_task("t2")
+        ti3.task = ser.get_task("t3")
+
+        ti1.state = TaskInstanceState.SKIPPED
+        session.commit()
+
+        dep_context = DepContext(deps={TriggerRuleDep()})
+        assert ti2.are_dependencies_met(dep_context=dep_context, session=session) is True
+        assert ti3.are_dependencies_met(dep_context=dep_context, session=session) is False
+
+        ti2.state = TaskInstanceState.SUCCESS
+        session.commit()
+
+        dep_context_after = DepContext(deps={TriggerRuleDep()})
+        assert ti3.are_dependencies_met(dep_context=dep_context_after, session=session) is True

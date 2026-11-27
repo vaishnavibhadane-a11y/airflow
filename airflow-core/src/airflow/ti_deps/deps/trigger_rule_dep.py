@@ -145,9 +145,7 @@ class TriggerRuleDep(BaseTIDep):
                 return None
             from airflow.models.backfill import Backfill
 
-            selected = session.scalar(
-                select(Backfill.task_ids).where(Backfill.id == dag_run.backfill_id)
-            )
+            selected = session.scalar(select(Backfill.task_ids).where(Backfill.id == dag_run.backfill_id))
             return frozenset(selected) if selected is not None else None
 
         @functools.lru_cache
@@ -372,21 +370,19 @@ class TriggerRuleDep(BaseTIDep):
 
         def _evaluate_direct_relatives() -> Iterator[TIDepStatus]:
             """Evaluate whether ``ti``'s trigger rule in direct relatives was met."""
-            backfill_task_ids = _get_backfill_task_ids()  # <-- ADDED
-            if backfill_task_ids is not None:  # <-- ADDED
-                upstream_tasks = {  # <-- ADDED
-                    t.task_id: t for t in task.upstream_list if t.task_id in backfill_task_ids  # <-- ADDED
-                }  # <-- ADDED
-            else:  # <-- ADDED
-                upstream_tasks = {t.task_id: t for t in task.upstream_list}  # <-- INDENTED
+            backfill_task_ids = _get_backfill_task_ids()
+            if backfill_task_ids is not None:
+                upstream_tasks = {t.task_id: t for t in task.upstream_list if t.task_id in backfill_task_ids}
+                relevant_upstream_ids = {tid for tid in task.upstream_task_ids if tid in backfill_task_ids}
+                if not relevant_upstream_ids:
+                    yield self._passing_status(
+                        reason="The task instance did not have any upstream tasks in the backfill subset."
+                    )
+                    return
+            else:
+                upstream_tasks = {t.task_id: t for t in task.upstream_list}
+                relevant_upstream_ids = task.upstream_task_ids
 
-            if not upstream_tasks:  # <-- ADDED
-                yield self._passing_status(  # <-- ADDED
-                    reason="The task instance did not have any upstream tasks in the backfill subset."  # <-- ADDED
-                )  # <-- ADDED
-                return  # <-- ADDED
-
-            relevant_upstream_ids = upstream_tasks.keys()  # <-- ADDED
             trigger_rule = task.trigger_rule
             trigger_rule_str = getattr(trigger_rule, "value", trigger_rule)
 
@@ -395,9 +391,11 @@ class TriggerRuleDep(BaseTIDep):
                 for finished_ti in dep_context.ensure_finished_tis(
                     ti.get_dagrun(session=session), session=session
                 )
-                if _is_relevant_upstream(upstream=finished_ti, relevant_ids=relevant_upstream_ids)  # <-- UPDATED
+                if _is_relevant_upstream(
+                    upstream=finished_ti, relevant_ids=relevant_upstream_ids
+                )  # <-- UPDATED
             )
-            
+
             upstream_states = _UpstreamTIStates.calculate(finished_upstream_tis)
 
             success = upstream_states.success

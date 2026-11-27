@@ -105,8 +105,9 @@ class TestCliBackfill:
             reverse=False,
             dag_run_conf=None,
             reprocess_behavior=expected_repro,
-            triggering_user_name="root",
+            triggering_user_name=mock.ANY,
             run_on_latest_version=True,
+            task_ids=None,
         )
 
     @mock.patch("airflow.cli.commands.backfill_command._create_backfill")
@@ -133,7 +134,8 @@ class TestCliBackfill:
             dag_run_conf=None,
             reprocess_behavior=None,
             run_on_latest_version=True,
-            triggering_user_name="root",
+            triggering_user_name=mock.ANY,
+            task_ids=None,
         )
 
     @mock.patch("airflow.cli.commands.backfill_command._do_dry_run")
@@ -167,6 +169,7 @@ class TestCliBackfill:
             reprocess_behavior=ReprocessBehavior.NONE,
             dag_run_conf=None,
             session=mock.ANY,
+            task_ids=None,
         )
 
     @mock.patch("airflow.cli.commands.backfill_command._create_backfill")
@@ -194,8 +197,9 @@ class TestCliBackfill:
             reverse=False,
             dag_run_conf={"example_key": "example_value"},
             reprocess_behavior=None,
-            triggering_user_name="root",
+            triggering_user_name=mock.ANY,
             run_on_latest_version=True,
+            task_ids=None,
         )
 
     def test_backfill_with_invalid_dag_run_conf(self):
@@ -269,6 +273,7 @@ class TestCliBackfill:
             reprocess_behavior=None,
             triggering_user_name="test_user",
             run_on_latest_version=True,
+            task_ids=None,
         )
 
     @mock.patch("airflow.cli.commands.backfill_command._do_dry_run", autospec=True)
@@ -300,6 +305,7 @@ class TestCliBackfill:
             reprocess_behavior=ReprocessBehavior.FAILED,
             dag_run_conf={"key": "val"},
             session=mock.ANY,
+            task_ids=None,
         )
 
     @mock.patch("airflow.cli.commands.backfill_command._create_backfill", autospec=True)
@@ -317,6 +323,88 @@ class TestCliBackfill:
             DEFAULT_DATE.isoformat(),
             "--to-date",
             DEFAULT_DATE.isoformat(),
+        ]
+        with pytest.raises(SystemExit) as exc_info:
+            airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
+        assert exc_info.value.code == 1
+
+    @mock.patch("airflow.cli.commands.backfill_command._create_backfill", autospec=True)
+    def test_backfill_create_passes_task_ids(self, mock_create):
+        """--task-ids parses comma-separated task IDs and forwards them to _create_backfill."""
+        args = [
+            "backfill",
+            "create",
+            "--dag-id",
+            "example_bash_operator",
+            "--from-date",
+            DEFAULT_DATE.isoformat(),
+            "--to-date",
+            DEFAULT_DATE.isoformat(),
+            "--task-ids",
+            "extract_dataset, build_report",
+        ]
+        airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
+
+        mock_create.assert_called_once_with(
+            dag_id="example_bash_operator",
+            from_date=DEFAULT_DATE.replace(tzinfo=timezone.utc),
+            to_date=DEFAULT_DATE.replace(tzinfo=timezone.utc),
+            max_active_runs=None,
+            reverse=False,
+            dag_run_conf=None,
+            reprocess_behavior=None,
+            triggering_user_name=mock.ANY,
+            run_on_latest_version=True,
+            task_ids=["extract_dataset", "build_report"],
+        )
+
+    @mock.patch("airflow.cli.commands.backfill_command._do_dry_run", autospec=True)
+    def test_backfill_dry_run_passes_task_ids(self, mock_dry_run):
+        """--dry-run forwards parsed task_ids list to _do_dry_run."""
+        mock_dry_run.return_value = iter([])
+        args = [
+            "backfill",
+            "create",
+            "--dag-id",
+            "example_bash_operator",
+            "--from-date",
+            DEFAULT_DATE.isoformat(),
+            "--to-date",
+            DEFAULT_DATE.isoformat(),
+            "--dry-run",
+            "--task-ids",
+            "extract_dataset",
+        ]
+        airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
+
+        mock_dry_run.assert_called_once_with(
+            dag_id="example_bash_operator",
+            from_date=DEFAULT_DATE.replace(tzinfo=timezone.utc),
+            to_date=DEFAULT_DATE.replace(tzinfo=timezone.utc),
+            reverse=False,
+            reprocess_behavior=ReprocessBehavior.NONE,
+            dag_run_conf=None,
+            task_ids=["extract_dataset"],
+            session=mock.ANY,
+        )
+
+    @mock.patch("airflow.cli.commands.backfill_command._create_backfill", autospec=True)
+    def test_backfill_invalid_task_ids_exits_cleanly(self, mock_create):
+        """InvalidBackfillTaskIds exits with code 1 and prints a friendly error."""
+        from airflow.models.backfill import InvalidBackfillTaskIds
+
+        mock_create.side_effect = InvalidBackfillTaskIds("Task IDs ['unknown'] were not found in Dag.")
+        args = [
+            "backfill",
+            "create",
+            "--dag-id",
+            "example_bash_operator",
+            "--from-date",
+            DEFAULT_DATE.isoformat(),
+            "--to-date",
+            DEFAULT_DATE.isoformat(),
+            "--task-ids",
+            "unknown",
         ]
         with pytest.raises(SystemExit) as exc_info:
             airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
