@@ -24,6 +24,7 @@ from typing_extensions import NotRequired
 from airflow._shared.module_loading import qualname
 from airflow._shared.timezones import timezone
 from airflow.serialization.definitions.assets import SerializedAssetBase
+from airflow._shared.partition_keys import suggest_partition_key as suggest_partition_key_common
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
@@ -519,6 +520,14 @@ class Timetable(Protocol):
             partition_key=dag_run.partition_key,
         )
 
+    def suggest_partition_key(self, now: DateTime) -> str | None:
+        """Suggest a partition key for a manually triggered Dag."""
+        compute_key = getattr(self, "_compute_current_partition_key", None)
+        return suggest_partition_key_common(
+            partitioned=self.partitioned,
+            partitioned_at_runtime=self.partitioned_at_runtime,
+            compute_key=(lambda: compute_key(now)) if compute_key else None,
+        )
 
 def compute_rollup_fingerprint(timetable: Timetable) -> dict:
     """

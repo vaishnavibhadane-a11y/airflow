@@ -206,6 +206,7 @@ class DAGDetailsResponse(DAGResponse):
     owner_links: dict[str, str] | None = None
     is_favorite: bool = False
     active_runs_count: int = 0
+    suggested_partition_key: str | None = None
 
     @field_validator("timezone", mode="before")
     @classmethod

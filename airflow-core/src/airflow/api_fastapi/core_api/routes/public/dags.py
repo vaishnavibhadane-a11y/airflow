@@ -16,6 +16,7 @@
 # under the License.
 
 from __future__ import annotations
+import logging
 
 from typing import Annotated
 
@@ -78,7 +79,8 @@ from airflow.models import DagModel
 from airflow.models.dag_favorite import DagFavorite
 from airflow.models.dagrun import DagRun
 from airflow.utils.state import DagRunState
-
+from airflow._shared.timezones.timezone import utcnow
+log = logging.getLogger(__name__)
 dags_router = AirflowRouter(tags=["DAG"], prefix="/dags")
 
 
@@ -259,8 +261,21 @@ def get_dag_details(
     setattr(dag_model, "is_favorite", is_favorite)
     setattr(dag_model, "active_runs_count", active_runs_count)
 
-    return DAGDetailsResponse.model_validate(dag_model)
+    details = DAGDetailsResponse.model_validate(dag_model)
 
+    if dag.timetable.partitioned and not dag.timetable.partitioned_at_runtime:
+        try:
+            details.suggested_partition_key = (
+                dag.timetable.suggest_partition_key(utcnow())
+            )
+        except Exception:
+            log.exception(
+                "Failed to suggest partition key for DAG %s using timetable %s",
+                dag_id,
+                type(dag.timetable).__name__,
+            )
+
+    return details
 
 @dags_router.patch(
     "/{dag_id}",
