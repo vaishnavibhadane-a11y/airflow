@@ -104,7 +104,7 @@ class FeatureStoreHook(GoogleBaseHook):
         custom_endpoint: str | None = None,
     ) -> FeatureOnlineStoreServiceClient:
         from google.cloud.aiplatform_v1beta1 import FeatureOnlineStoreServiceClient
-        
+
         return FeatureOnlineStoreServiceClient(
             credentials=self.get_credentials(),
             client_info=CLIENT_INFO,

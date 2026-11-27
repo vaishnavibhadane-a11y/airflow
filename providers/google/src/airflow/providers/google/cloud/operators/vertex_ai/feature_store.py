@@ -97,8 +97,6 @@ class SyncFeatureViewOperator(GoogleCloudBaseOperator):
 
     def execute(self, context: Context) -> str:
         """Execute the feature view sync operation."""
-        from google.cloud.aiplatform_v1beta1.types import FeatureViewDataFormat
-        
         self.hook = FeatureStoreHook(
             gcp_conn_id=self.gcp_conn_id,
             impersonation_chain=self.impersonation_chain,
@@ -494,6 +492,10 @@ class FetchFeatureValuesOperator(GoogleCloudBaseOperator, OperationHelper):
 
     def execute(self, context: Context) -> dict[str, Any]:
         """Execute the get feature view sync operation."""
+        # CHANGED: deferred import - only needed when the task runs, so Dag parsing
+        # no longer loads google.cloud.aiplatform_v1beta1.
+        from google.cloud.aiplatform_v1beta1.types import FeatureViewDataFormat
+
         hook = FeatureStoreHook(
             gcp_conn_id=self.gcp_conn_id,
             impersonation_chain=self.impersonation_chain,
