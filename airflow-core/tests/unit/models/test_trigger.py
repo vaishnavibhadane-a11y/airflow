@@ -239,7 +239,7 @@ def test_submit_event(mock_callback_handle_event, session, create_task_instance)
 
 
 @pytest.mark.parametrize(("asset_count", "expected_query_count"), [(1, 6), (5, 6)])
-@patch("airflow.models.trigger.AssetManager.register_asset_change")
+@patch("airflow.models.trigger.asset_manager.register_asset_change")
 def test_submit_event_no_n_plus_one_for_assets(_, session, asset_count, expected_query_count):
     """Ensure asset notifications do not trigger per-asset lazy-load queries."""
     trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
