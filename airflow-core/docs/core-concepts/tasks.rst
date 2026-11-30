@@ -159,10 +159,12 @@ The SLA feature from Airflow 2 has been removed in 3.0 and was replaced in Airfl
 Special Exceptions
 ------------------
 
-If you want to control your task's state from within custom Task/Operator code, Airflow provides two special exceptions you can raise:
+If you want to control your task's outcome from within task or operator code, Airflow provides these exceptions:
 
 * ``AirflowSkipException`` will mark the current task as skipped
 * ``AirflowFailException`` will mark the current task as failed *ignoring any remaining retry attempts*
+* ``AirflowResultException(value)``, imported from ``airflow.sdk.exceptions``, publishes ``value``
+  using the normal return XCom settings and signals task failure. The task's usual retry policy applies.
 
 These can be useful if your code has extra knowledge about its environment and wants to fail/skip faster - e.g., skipping when it knows there's no data available, or fast-failing when it detects its API key is invalid (as that will not be fixed by a retry).
 

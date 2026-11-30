@@ -92,6 +92,7 @@ from airflow.sdk.exceptions import (
     AirflowException,
     AirflowFailException,
     AirflowRescheduleException,
+    AirflowResultException,
     AirflowRuntimeError,
     AirflowSensorTimeout,
     AirflowSkipException,
@@ -3742,6 +3743,71 @@ class TestXComAfterTaskExecution:
             )
         else:
             spy_agency.assert_spy_not_called(_xcom_push)
+
+    def test_result_exception_pushes_xcom_and_fails_task(self, create_runtime_ti, mock_supervisor_comms):
+        value = "failed result"
+
+        @task_decorator(retries=0, show_return_value_in_logs=False)
+        def fail_with_result():
+            raise AirflowResultException(value)
+
+        runtime_ti = create_runtime_ti(task=fail_with_result().operator)
+        log = mock.MagicMock(spec=structlog.typing.FilteringBoundLogger)
+
+        state, _, error = run(runtime_ti, context=runtime_ti.get_template_context(), log=log)
+
+        assert state == TaskInstanceState.FAILED
+        assert isinstance(error, AirflowResultException)
+        assert value not in str(error)
+        mock_supervisor_comms.send.assert_has_calls(
+            [
+                mock.call(
+                    SetXCom(
+                        key=BaseXCom.XCOM_RETURN_KEY,
+                        value=value,
+                        dag_id=runtime_ti.dag_id,
+                        run_id=runtime_ti.run_id,
+                        task_id=runtime_ti.task_id,
+                        map_index=runtime_ti.map_index,
+                    )
+                ),
+                mock.call(msg=TaskState(state=TaskInstanceState.FAILED, end_date=runtime_ti.end_date)),
+            ]
+        )
+
+    def test_result_exception_obeys_do_xcom_push(self, create_runtime_ti, spy_agency):
+        class CustomOperator(BaseOperator):
+            def execute(self, context):
+                raise AirflowResultException("failed result")
+
+        runtime_ti = create_runtime_ti(task=CustomOperator(task_id="result_exception", do_xcom_push=False))
+        spy_agency.spy_on(_xcom_push, call_original=False)
+
+        log = mock.MagicMock(spec=structlog.typing.FilteringBoundLogger)
+        run(runtime_ti, context=runtime_ti.get_template_context(), log=log)
+
+        spy_agency.assert_spy_not_called(_xcom_push)
+
+    def test_result_exception_supports_multiple_outputs(self, create_runtime_ti, spy_agency):
+        result = {"key1": "value1", "key2": "value2"}
+
+        class CustomOperator(BaseOperator):
+            def execute(self, context):
+                raise AirflowResultException(result)
+
+        runtime_ti = create_runtime_ti(task=CustomOperator(task_id="result_exception", multiple_outputs=True))
+        spy_agency.spy_on(_xcom_push, call_original=False)
+
+        log = mock.MagicMock(spec=structlog.typing.FilteringBoundLogger)
+        run(runtime_ti, context=runtime_ti.get_template_context(), log=log)
+
+        assert runtime_ti.state == TaskInstanceState.FAILED
+        spy_agency.assert_spy_call_count(_xcom_push, 3)
+        for key, value in result.items():
+            spy_agency.assert_spy_called_with(_xcom_push, runtime_ti, key, value)
+        spy_agency.assert_spy_called_with(
+            _xcom_push, runtime_ti, BaseXCom.XCOM_RETURN_KEY, result, mapped_length=None
+        )
 
     def test_xcom_with_multiple_outputs(self, create_runtime_ti, spy_agency):
         """Test that the task pushes to XCom when multiple outputs are returned."""
