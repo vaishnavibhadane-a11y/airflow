@@ -1363,9 +1363,20 @@ class DagFileProcessorManager(LoggingMixin):
             finished.append(file)
             self.handle_parsing_result(file, proc)
 
+        bundle_to_team = self._get_team_names({file.bundle_name for file in finished})
         for file in finished:
             processor = self._processors.pop(file)
             processor.close()
+            stats.decr(
+                "dag_processing.processes",
+                tags=prune_dict(
+                    {
+                        "file_path": file.normalized_file_path_for_stats,
+                        "action": "finish",
+                        "team_name": bundle_to_team.get(file.bundle_name),
+                    }
+                ),
+            )
 
     def _get_log_dir(self) -> str:
         return os.path.join(self.base_log_dir, timezone.utcnow().strftime("%Y-%m-%d"))
@@ -1460,6 +1471,7 @@ class DagFileProcessorManager(LoggingMixin):
 
     def _create_process(self, dag_file: DagFileInfo) -> DagFileProcessorProcess:
         id = uuid7()
+        team_name = self._get_team_name(dag_file.bundle_name)
 
         callback_to_execute_for_file = self._callback_to_execute.pop(dag_file, [])
         logger, logger_filehandle = self._get_logger_for_dag_file(dag_file)
@@ -1469,6 +1481,7 @@ class DagFileProcessorManager(LoggingMixin):
             path=dag_file.absolute_path,
             bundle_path=cast("Path", dag_file.bundle_path),
             bundle_name=dag_file.bundle_name,
+            team_name=team_name,
             dag_file_rel_path=str(dag_file.rel_path),
             callbacks=callback_to_execute_for_file,
             selector=self.selector,

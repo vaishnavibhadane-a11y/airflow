@@ -100,7 +100,7 @@ from airflow.sdk import (
 from airflow.sdk.api.datamodels._generated import AssetEventResponse, AssetResponse
 from airflow.sdk.definitions.callback import AsyncCallback
 from airflow.sdk.definitions.deadline import DeadlineReference
-from airflow.sdk.definitions.param import process_params
+from airflow.sdk.definitions.param import Param, process_params
 from airflow.sdk.definitions.taskgroup import TaskGroup
 from airflow.sdk.execution_time.comms import AssetEventsResult
 from airflow.serialization.definitions.assets import SerializedAsset
@@ -1803,6 +1803,69 @@ class TestTaskInstance:
 
         params = process_params(ti.task.dag, ti.task, dag_run.conf, suppress_exception=False)
         assert params["override"] is False
+
+    @conf_vars({("core", "dag_run_conf_overrides_params"): "False"})
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_from_dag_run_conf_when_override_disabled(
+        self, mock_mask_secret, create_task_instance
+    ):
+        ti = create_task_instance()
+        dag_run = ti.dag_run
+        secret = "my-test-secret"
+        dag_run.conf = {"password": secret}
+        ti.task.params = {
+            "password": Param(
+                default="task-default",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(
+            ti.task.dag, ti.task, dag_run.conf, suppress_exception=False
+        )
+
+        mock_mask_secret.assert_any_call(secret)
+        assert params["password"] == "task-default"
+        assert dag_run.conf["password"] == secret
+
+    @conf_vars({("core", "dag_run_conf_overrides_params"): "True"})
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_from_dag_run_conf_when_override_enabled(
+        self, mock_mask_secret, create_task_instance
+    ):
+        ti = create_task_instance()
+        dag_run = ti.dag_run
+        secret = "my-test-secret"
+        dag_run.conf = {"password": secret}
+        ti.task.params = {
+            "password": Param(
+                default="task-default",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(
+            ti.task.dag, ti.task, dag_run.conf, suppress_exception=False
+        )
+
+        mock_mask_secret.assert_any_call(secret)
+        assert params["password"] == secret
+        assert dag_run.conf["password"] == secret
+
+    @mock.patch("airflow.sdk.definitions.param.mask_secret")
+    def test_masks_password_param_default(self, mock_mask_secret, create_task_instance):
+        ti = create_task_instance()
+        ti.task.params = {
+            "password": Param(
+                default="default-secret",
+                schema={"type": "string", "format": "password"},
+            )
+        }
+
+        params = process_params(ti.task.dag, ti.task, None, suppress_exception=False)
+
+        mock_mask_secret.assert_any_call("default-secret")
+        assert params["password"] == "default-secret"
 
     def test_set_duration(self):
         task = EmptyOperator(task_id="op", email="test@test.test")
@@ -4007,6 +4070,7 @@ def test_clear_task_instances_recalculates_dagrun_queued_deadlines(dag_maker, se
         (DeadlineReference.FIXED_DATETIME, datetime.timedelta(hours=1)),
     ]
 
+    interval_by_alert = {}
     for deadline_type, interval in deadline_configs:
         if deadline_type == DeadlineReference.DAGRUN_QUEUED_AT:
             reference = DeadlineReference.DAGRUN_QUEUED_AT.serialize_reference()
@@ -4019,11 +4083,21 @@ def test_clear_task_instances_recalculates_dagrun_queued_deadlines(dag_maker, se
         deadline_alert = DeadlineAlertModel(
             serialized_dag_id=serialized_dag_id,
             reference=reference,
-            interval=interval.total_seconds(),
-            callback_def={"path": f"{__name__}.empty_callback_for_deadline", "kwargs": {}},
+            # The post-0117 stored shape; a bare number would hide the decode bug (#70368).
+            interval={
+                "__classname__": "datetime.timedelta",
+                "__version__": 2,
+                "__data__": interval.total_seconds(),
+            },
+            callback_def={
+                "__classname__": "airflow.sdk.definitions.callback.AsyncCallback",
+                "__version__": 0,
+                "__data__": {"path": f"{__name__}.empty_callback_for_deadline", "kwargs": {}},
+            },
         )
         session.add(deadline_alert)
         session.flush()
+        interval_by_alert[deadline_alert.id] = interval
 
         deadline = Deadline(
             dagrun_id=dag_run.id,
@@ -4055,12 +4129,83 @@ def test_clear_task_instances_recalculates_dagrun_queued_deadlines(dag_maker, se
     for deadline in deadlines_after:
         if deadline.deadline_time != deadline_times_by_alert[deadline.deadline_alert_id]:
             recalculated_count += 1
-            deadline_alert = session.get(DeadlineAlertModel, deadline.deadline_alert_id)
-            expected_time = dag_run.queued_at + datetime.timedelta(seconds=deadline_alert.interval)
+            expected_time = dag_run.queued_at + interval_by_alert[deadline.deadline_alert_id]
             assert deadline.deadline_time == expected_time
 
     assert recalculated_count == 2
 
+def _add_queued_at_deadline(session, dag, dag_run, interval_payload, deadline_time):
+    serialized_dag_id = session.scalar(
+        select(SerializedDagModel.id).where(SerializedDagModel.dag_id == dag.dag_id)
+    )
+    deadline_alert = DeadlineAlertModel(
+        serialized_dag_id=serialized_dag_id,
+        reference=DeadlineReference.DAGRUN_QUEUED_AT.serialize_reference(),
+        interval=interval_payload,
+        callback_def={
+            "__classname__": "airflow.sdk.definitions.callback.AsyncCallback",
+            "__version__": 0,
+            "__data__": {"path": f"{__name__}.empty_callback_for_deadline", "kwargs": {}},
+        },
+    )
+    session.add(deadline_alert)
+    session.flush()
+    session.add(
+        Deadline(
+            dagrun_id=dag_run.id,
+            deadline_alert_id=deadline_alert.id,
+            deadline_time=deadline_time,
+            callback=AsyncCallback(empty_callback_for_deadline),
+            dag_id=dag_run.dag_id,
+        )
+    )
+    session.flush()
+
+@pytest.mark.parametrize(
+    "interval_payload",
+    [
+        pytest.param(
+            {
+                "__classname__": "airflow.sdk.definitions.deadline.VariableInterval",
+                "__version__": 0,
+                "__data__": {"key": "deadline_seconds"},
+            },
+            id="variable_interval",
+        ),
+        pytest.param(
+            {"__classname__": "builtins.str", "__version__": 0, "__data__": "not an interval"},
+            id="undecodable_interval",
+        ),
+    ],
+)
+def test_clear_task_instances_leaves_unresolvable_deadline_unchanged(dag_maker, session, interval_payload):
+    """A deadline the clear cannot recalulate is left as it is, and the clear still succeeds."""
+    from airflow.models.variable import Variable
+
+    with dag_maker(dag_id="test_recalculate_skipped_deadline", schedule=datetime.timedelta(days=1)) as dag:
+        EmptyOperator(task_id="task_1")
+
+    dag_run = dag_maker.create_dagrun()
+    dag_run.get_task_instance("task_1", session=session).set_state(TaskInstanceState.SUCCESS, session=session)
+    original_queued_at = timezone.utcnow() - datetime.timedelta(hours=2)
+    original_clear_number = dag_run.clear_number
+    dag_run.queued_at = original_queued_at
+    session.add(Variable(key="deadline_seconds", val="1800"))
+    session.flush()
+
+    original_deadline_time = original_queued_at + datetime.timedelta(minutes=30)
+    _add_queued_at_deadline(session, dag, dag_run, interval_payload, original_deadline_time)
+
+    tis = session.scalars(select(TI).where(TI.dag_id == dag.dag_id, TI.run_id == dag_run.run_id)).all()
+    clear_task_instances(tis, session)
+    session.flush()
+    session.expire_all()
+
+    dag_run = session.scalar(select(DagRun).where(DagRun.id == dag_run.id))
+    assert dag_run.queued_at > original_queued_at
+    assert dag_run.clear_number == original_clear_number + 1
+    deadline = session.scalar(select(Deadline).where(Deadline.dagrun_id == dag_run.id))
+    assert deadline.deadline_time == original_deadline_time
 
 def test_get_dagrun_loaded_but_none_returns_dagrun(dag_maker, session):
     """

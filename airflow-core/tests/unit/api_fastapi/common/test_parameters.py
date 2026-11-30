@@ -481,11 +481,15 @@ class TestTaskDisplayNamePrefixPatternParam:
         assert "true" in sql or "1 = 1" in sql
 
 
-def _make_datetime_filter(filter_name, model=TaskInstance, attribute_name=None, **kwargs):
+def _make_datetime_filter(
+    filter_name, model=TaskInstance, attribute_name=None, null_lower_bound_clause=None, **kwargs
+):
     """Call datetime_range_filter_factory outside FastAPI by supplying None for all omitted bounds."""
     defaults = dict(lower_bound_gte=None, lower_bound_gt=None, upper_bound_lte=None, upper_bound_lt=None)
     defaults.update(kwargs)
-    return datetime_range_filter_factory(filter_name, model, attribute_name)(**defaults)
+    return datetime_range_filter_factory(
+        filter_name, model, attribute_name, null_lower_bound_clause=null_lower_bound_clause
+    )(**defaults)
 
 
 class TestDatetimeRangeFilterFactory:
@@ -536,4 +540,19 @@ class TestDatetimeRangeFilterFactory:
         bound = datetime(2026, 5, 3, 12, 0, 0, tzinfo=timezone.utc)
         rf = _make_datetime_filter("start_date", upper_bound_lte=bound)
         sql = _compile(rf.to_orm(select(TaskInstance)))
+        assert "coalesce" not in sql
+
+    @pytest.mark.parametrize("bound_key", ["lower_bound_gte", "lower_bound_gt"])
+    def test_null_lower_bound_clause_scopes_null_branch(self, bound_key):
+        """When null_lower_bound_clause is supplied, lower-bound NULL branch requires both conditions."""
+        bound = datetime(2026, 5, 3, 12, 0, 0, tzinfo=timezone.utc)
+        rf = _make_datetime_filter(
+            "start_date",
+            model=DagRun,
+            null_lower_bound_clause=DagRun.end_date.is_(None),
+            **{bound_key: bound},
+        )
+        sql = _compile(rf.to_orm(select(DagRun)))
+        assert "dag_run.start_date is null and dag_run.end_date is null" in sql
+        assert "now()" not in sql
         assert "coalesce" not in sql

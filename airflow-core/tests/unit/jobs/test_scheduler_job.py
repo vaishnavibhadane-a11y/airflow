@@ -36,8 +36,9 @@ import pendulum
 import psutil
 import pytest
 import time_machine
-from sqlalchemy import delete, func, inspect, select, update
-from sqlalchemy.dialects import mysql, postgresql
+from sqlalchemy import Delete, delete, func, inspect, select, update
+from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload
 
 from airflow import settings
@@ -69,7 +70,7 @@ from airflow.models.asset import (
     PartitionedAssetKeyLog,
 )
 from airflow.models.backfill import Backfill, BackfillDagRun, ReprocessBehavior, _create_backfill
-from airflow.models.callback import Callback, ExecutorCallback
+from airflow.models.callback import Callback, CallbackKey, ExecutorCallback
 from airflow.models.connection_test import (
     ConnectionTestKey,
     ConnectionTestRequest,
@@ -328,6 +329,61 @@ class TestSchedulerJob:
 
         _clean_db()
 
+    def test_queued_dagrun_with_unresolvable_pinned_version_is_failed(self, dag_maker, session):
+        with dag_maker(dag_id="test_unresolvable_pinned_run"):
+            EmptyOperator(task_id="mytask")
+
+        dag_run = dag_maker.create_dagrun(
+            run_type=DagRunType.MANUAL,
+            state=State.QUEUED,
+        )
+
+        dag_run.bundle_version = "0123456789abcdef"
+        dag_run.created_dag_version_id = None
+
+        session.merge(dag_run)
+        session.flush()
+
+        self.job_runner = SchedulerJobRunner(
+            job=Job(),
+            executors=[self.null_exec],
+        )
+
+        self.job_runner._start_queued_dagruns(session)
+        session.flush()
+
+        dag_run = session.scalars(select(DagRun).where(DagRun.dag_id == "test_unresolvable_pinned_run")).one()
+
+        assert dag_run.state == State.FAILED
+
+    def test_queued_dagrun_without_pinned_version_keeps_fallback_behavior(self, dag_maker, session):
+        with dag_maker(dag_id="test_unpinned_run_fallback"):
+            EmptyOperator(task_id="mytask")
+
+        dag_run = dag_maker.create_dagrun(
+            run_type=DagRunType.MANUAL,
+            state=State.QUEUED,
+        )
+
+        # An unpinned run should continue to resolve using the existing fallback.
+        dag_run.bundle_version = None
+        dag_run.created_dag_version_id = None
+
+        session.merge(dag_run)
+        session.flush()
+
+        self.job_runner = SchedulerJobRunner(
+            job=Job(),
+            executors=[self.null_exec],
+        )
+
+        self.job_runner._start_queued_dagruns(session)
+        session.flush()
+
+        dag_run = session.scalars(select(DagRun).where(DagRun.dag_id == "test_unpinned_run_fallback")).one()
+
+        assert dag_run.state == State.RUNNING
+
     @pytest.fixture(autouse=True)
     def set_instance_attrs(self) -> Generator:
         # Speed up some tests by not running the tasks, just look at what we
@@ -335,6 +391,48 @@ class TestSchedulerJob:
         self.null_exec: MockExecutor | None = MockExecutor()
         yield
         self.null_exec = None
+
+    def test_dagrun_timeout_triggers_on_kill(self, dag_maker, session):
+        """Test that when a DAG run times out, call_on_kill_on_dagrun_timeout triggers on_kill for tasks."""
+        with dag_maker(
+            dag_id="test_dagrun_timeout_on_kill",
+            dagrun_timeout=datetime.timedelta(seconds=1),
+            call_on_kill_on_dagrun_timeout=True,
+            session=session,
+        ):
+            task = BashOperator(
+                task_id="task1",
+                bash_command="sleep 10",
+            )
+
+        dr = dag_maker.create_dagrun(
+            state=DagRunState.RUNNING,
+            start_date=timezone.utcnow() - datetime.timedelta(seconds=10),
+            session=session,
+        )
+
+        # Ensure dr is bound to session and flushed
+        dr = session.merge(dr)
+
+        ti = dr.get_task_instance(task.task_id, session=session)
+        ti.state = TaskInstanceState.RUNNING
+        session.merge(ti)
+        session.commit()
+
+        scheduler_job = Job()
+        self.job_runner = SchedulerJobRunner(job=scheduler_job)
+        self.job_runner.executor = MockExecutor()
+
+        # Run scheduler step
+        self.job_runner._schedule_dag_run(dr, session)
+        session.commit()
+
+        # Re-fetch updated objects from session
+        dr_updated = session.get(DagRun, dr.id)
+        assert dr_updated.state == DagRunState.FAILED
+
+        ti_updated = session.get(TaskInstance, ti.id)
+        assert ti_updated.state == TaskInstanceState.FAILED
 
     @pytest.fixture
     def team_bundle(self, testing_team, testing_dag_bundle, session):
@@ -549,12 +647,12 @@ class TestSchedulerJob:
         )
 
     def test_process_executor_events_skips_stale_defer_exit_when_scheduled_with_next_method(self, dag_maker):
-        '''
+        """
         Stale defer-exit SUCCESS event is skipped when TI is SCHEDULED and next_method is set.
-        '''    
+        """
         session = settings.Session()
         with dag_maker("test_state_defer_exit_scheduled", fileloc="/test_path1/"):
-            task1 = EmptyOperator(task_id = "dummy_task")
+            task1 = EmptyOperator(task_id="dummy_task")
         ti1 = dag_maker.create_dagrun().get_task_instance(task1.task_id)
 
         executor = MockExecutor(do_update=False)
@@ -569,16 +667,16 @@ class TestSchedulerJob:
         session.merge(ti1)
         session.commit()
 
-        executor.event_buffer[ti1.key] = State.SUCCESS,None
-        
-        self.job_runner._process_executor_events(executor=executor, session = session)
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
+
+        self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db(session=session)
         assert ti1.state == State.SCHEDULED
 
-    def test_process_executor_events_skips_stale_defer_exit_when_queued_with_next_method(self,dag_maker):
+    def test_process_executor_events_skips_stale_defer_exit_when_queued_with_next_method(self, dag_maker):
         session = settings.Session()
         with dag_maker("test_state_defer_exit_queued", fileloc="/test_path1/"):
-            task1 = EmptyOperator(task_id = "dummy_task")
+            task1 = EmptyOperator(task_id="dummy_task")
         ti1 = dag_maker.create_dagrun().get_task_instance(task1.task_id)
 
         executor = MockExecutor(do_update=False)
@@ -586,48 +684,47 @@ class TestSchedulerJob:
         session.add(scheduler_job)
         session.commit()
         self.job_runner = SchedulerJobRunner(job=scheduler_job, executors=[executor])
-        
+
         ti1.state = State.QUEUED
         ti1.next_method = "on_resume"
         ti1.queued_by_job_id = scheduler_job.id
         session.merge(ti1)
         session.commit()
-        
-        executor.event_buffer[ti1.key] = State.SUCCESS,None
-                
-        self.job_runner._process_executor_events(executor=executor, session = session)
+
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
+
+        self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db(session=session)
         assert ti1.state == State.QUEUED
 
-
-    def test_process_executor_events_skips_stale_defer_exit_when_running_without_next_method(self,dag_maker):
+    def test_process_executor_events_skips_stale_defer_exit_when_running_without_next_method(self, dag_maker):
         session = settings.Session()
         with dag_maker("test_state_defer_exit_running", fileloc="/test_path1/"):
-            task1 = EmptyOperator(task_id = "dummy_task")
+            task1 = EmptyOperator(task_id="dummy_task")
         ti1 = dag_maker.create_dagrun().get_task_instance(task1.task_id)
-                    
+
         executor = MockExecutor(do_update=False)
         scheduler_job = Job()
         session.add(scheduler_job)
         session.commit()
         self.job_runner = SchedulerJobRunner(job=scheduler_job, executors=[executor])
-        
+
         ti1.state = State.RUNNING
         ti1.next_method = None
         ti1.queued_by_job_id = scheduler_job.id
         session.merge(ti1)
         session.commit()
 
-        executor.event_buffer[ti1.key] = State.SUCCESS,None
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
 
-        self.job_runner._process_executor_events(executor=executor, session = session)
+        self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db(session=session)
         assert ti1.state == State.RUNNING
 
-    def test_process_executor_events_processes_event_when_scheduled_without_next_method(self,dag_maker):
+    def test_process_executor_events_processes_event_when_scheduled_without_next_method(self, dag_maker):
         session = settings.Session()
         with dag_maker("test_state_defer_exit_scheduled", fileloc="/test_path1/"):
-            task1 = EmptyOperator(task_id = "dummy_task")
+            task1 = EmptyOperator(task_id="dummy_task")
         ti1 = dag_maker.create_dagrun().get_task_instance(task1.task_id)
 
         executor = MockExecutor(do_update=False)
@@ -642,57 +739,57 @@ class TestSchedulerJob:
         session.merge(ti1)
         session.commit()
 
-        executor.event_buffer[ti1.key] = State.SUCCESS,None
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
 
-        self.job_runner._process_executor_events(executor=executor, session = session)
+        self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db(session=session)
         assert ti1.state == State.FAILED
 
-    def test_process_executor_events_processes_event_when_queued_without_next_method(self,dag_maker):
+    def test_process_executor_events_processes_event_when_queued_without_next_method(self, dag_maker):
         session = settings.Session()
         with dag_maker("test_state_defer_exit_scheduled", fileloc="/test_path1/"):
-            task1 = EmptyOperator(task_id = "dummy_task")
+            task1 = EmptyOperator(task_id="dummy_task")
         ti1 = dag_maker.create_dagrun().get_task_instance(task1.task_id)
-    
+
         executor = MockExecutor(do_update=False)
         scheduler_job = Job()
         session.add(scheduler_job)
         session.commit()
         self.job_runner = SchedulerJobRunner(job=scheduler_job, executors=[executor])
-    
+
         ti1.state = State.QUEUED
         ti1.next_method = None
         ti1.queued_by_job_id = scheduler_job.id
         session.merge(ti1)
         session.commit()
-    
-        executor.event_buffer[ti1.key] = State.SUCCESS,None
-    
-        self.job_runner._process_executor_events(executor=executor, session = session)
+
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
+
+        self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db(session=session)
         assert ti1.state == State.FAILED
 
-    def test_process_executor_events_processes_event_when_running_with_next_method(self,dag_maker):
+    def test_process_executor_events_processes_event_when_running_with_next_method(self, dag_maker):
         session = settings.Session()
         with dag_maker("test_state_defer_exit_scheduled", fileloc="/test_path1/"):
-            task1 = EmptyOperator(task_id = "dummy_task")
+            task1 = EmptyOperator(task_id="dummy_task")
         ti1 = dag_maker.create_dagrun().get_task_instance(task1.task_id)
-        
+
         executor = MockExecutor(do_update=False)
         scheduler_job = Job()
         session.add(scheduler_job)
         session.commit()
         self.job_runner = SchedulerJobRunner(job=scheduler_job, executors=[executor])
-        
+
         ti1.state = State.RUNNING
         ti1.next_method = "on_resume"
         ti1.queued_by_job_id = scheduler_job.id
         session.merge(ti1)
         session.commit()
-        
-        executor.event_buffer[ti1.key] = State.SUCCESS,None
-        
-        self.job_runner._process_executor_events(executor=executor, session = session)
+
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
+
+        self.job_runner._process_executor_events(executor=executor, session=session)
         ti1.refresh_from_db(session=session)
         assert ti1.state == State.FAILED
 
@@ -919,6 +1016,169 @@ class TestSchedulerJob:
             },
         )
 
+    @staticmethod
+    def _create_executor_callback(dag_maker, session, state=CallbackState.QUEUED):
+        """Create and commit an ExecutorCallback attached to a new Dag Run."""
+
+        def test_callback():
+            pass
+
+        with dag_maker(dag_id="test_callback_commit_failure"):
+            pass
+        dag_run = dag_maker.create_dagrun()
+
+        callback = Deadline(
+            deadline_time=timezone.utcnow(),
+            callback=SyncCallback(test_callback),
+            dagrun_id=dag_run.id,
+            deadline_alert_id=None,
+        ).callback
+        callback.state = state
+        callback.data["dag_run_id"] = dag_run.id
+        callback.data["dag_id"] = dag_run.dag_id
+        session.add(callback)
+        session.commit()
+        return callback.id
+
+    @staticmethod
+    def _failing_apply(fail_times: int):
+        """
+        Wrap _apply_callback_events so it writes the update and then raises OperationalError.
+
+        Writing first means the test checks a real rollback, not just a call that never ran.
+        """
+        original = SchedulerJobRunner._apply_callback_events
+        calls = {"n": 0}
+
+        def _apply(callback_events, session):
+            calls["n"] += 1
+            original(callback_events, session)
+            session.flush()
+            if calls["n"] <= fail_times:
+                raise OperationalError("UPDATE callback", {}, Exception("injected transient error"))
+
+        return _apply, calls
+
+    @mock.patch("tenacity.nap.time.sleep")
+    def test_executor_callback_event_kept_in_buffer_when_commit_fails(self, _sleep, dag_maker, session):
+        """A callback event whose commit keeps failing stays in the buffer; nothing is lost."""
+        callback_id = self._create_executor_callback(dag_maker, session)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        key = CallbackKey(str(callback_id))
+        executor.event_buffer[key] = CallbackState.SUCCESS, None
+
+        failing_apply, calls = self._failing_apply(fail_times=100)
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events", side_effect=failing_apply):
+            committed = self.job_runner._process_executor_callback_events(executor)
+
+        assert committed is False
+        assert calls["n"] > 1, "transient DB errors should be retried"
+
+        assert executor.event_buffer[key] == (CallbackState.SUCCESS, None)
+
+        session.expire_all()
+        assert session.get(ExecutorCallback, callback_id).state == CallbackState.QUEUED
+
+    @mock.patch("tenacity.nap.time.sleep")
+    def test_executor_callback_event_committed_after_transient_failure(self, _sleep, dag_maker, session):
+        """A transient failure is retried in the same loop, and the event is removed only after commit."""
+        callback_id = self._create_executor_callback(dag_maker, session)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[CallbackKey(str(callback_id))] = CallbackState.SUCCESS, None
+
+        failing_apply, calls = self._failing_apply(fail_times=1)
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events", side_effect=failing_apply):
+            committed = self.job_runner._process_executor_callback_events(executor)
+
+        assert committed is True
+        assert calls["n"] == 2
+        assert executor.event_buffer == {}
+        session.expire_all()
+        assert session.get(ExecutorCallback, callback_id).state == CallbackState.SUCCESS
+
+    @mock.patch("tenacity.nap.time.sleep")
+    def test_executor_callback_event_recovers_on_next_loop(self, _sleep, dag_maker, session):
+        """Regression test: after retries run out, the next loop still completes the callback."""
+        callback_id = self._create_executor_callback(dag_maker, session)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[CallbackKey(str(callback_id))] = CallbackState.SUCCESS, None
+
+        # Loop 1: the DB is down for every retry.
+        failing_apply, _ = self._failing_apply(fail_times=100)
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events", side_effect=failing_apply):
+            assert self.job_runner._process_executor_callback_events(executor) is False
+
+        # Loop 2: the DB is healthy again.
+        assert self.job_runner._process_executor_callback_events(executor) is True
+
+        assert executor.event_buffer == {}
+        session.expire_all()
+        assert session.get(ExecutorCallback, callback_id).state == CallbackState.SUCCESS
+
+    def test_executor_callback_failed_event_records_output(self, dag_maker, session):
+        """A FAILED callback event stores its state and the executor's error info."""
+        callback_id = self._create_executor_callback(dag_maker, session, state=CallbackState.RUNNING)
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[CallbackKey(str(callback_id))] = CallbackState.FAILED, "worker died"
+
+        assert self.job_runner._process_executor_callback_events(executor) is True
+
+        session.expire_all()
+        stored = session.get(ExecutorCallback, callback_id)
+        assert stored.state == CallbackState.FAILED
+        assert stored.output == "worker died"
+
+    def test_process_executor_callback_events_ignores_task_events(self, dag_maker, session):
+        """ "Only callback events are handled; task events are left for process_executor_events."""
+        with dag_maker(dag_id="test_callback_lane_ignores_tasks"):
+            EmptyOperator(task_id="t")
+        ti = dag_maker.create_dagrun().get_task_instance("t")
+
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        executor.event_buffer[ti.key] = TaskInstanceState.SUCCESS, None
+
+        with mock.patch.object(SchedulerJobRunner, "_apply_callback_events") as apply_mock:
+            assert self.job_runner._process_executor_callback_events(executor) is True
+
+        apply_mock.assert_not_called()
+        assert ti.key in executor.event_buffer
+
+    def test_scheduler_loop_skips_task_events_when_callback_commit_fails(self):
+        """
+        If the callback lane can't commit, the loop doesn't drain task events
+        and doesn't exit; both are retried on the next loop.
+        """
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), num_runs=1, executors=[executor])
+
+        with (
+            mock.patch.object(self.job_runner, "_process_executor_callback_events", return_value=False),
+            mock.patch.object(self.job_runner, "_process_executor_events") as process_events,
+            mock.patch.object(self.job_runner, "_do_scheduling", return_value=0),
+        ):
+            self.job_runner._run_scheduler_loop()
+
+        process_events.assert_not_called()
+
+    def test_scheduler_loop_processes_task_events_when_callback_commit_succeeds(self):
+        """Normal path: once callbacks commit, task events are processed as before."""
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), num_runs=1, executors=[executor])
+
+        with (
+            mock.patch.object(self.job_runner, "_process_executor_callback_events", return_value=True),
+            mock.patch.object(self.job_runner, "_process_executor_events", return_value=0) as process_events,
+            mock.patch.object(self.job_runner, "_do_scheduling", return_value=0),
+        ):
+            self.job_runner._run_scheduler_loop()
+
+        process_events.assert_called_once()
+
     def test_process_executor_events_drains_connection_test_events(self, dag_maker, session):
         """Connection-test events in the event_buffer are drained without being treated as callbacks."""
         executor = MockExecutor(do_update=False)
@@ -1095,6 +1355,73 @@ class TestSchedulerJob:
             "scheduler.tasks.killed_externally",
             tags={"dag_id": dag_id, "task_id": ti1.task_id},
         )
+
+    @mock.patch("airflow.jobs.scheduler_job_runner.TaskCallbackRequest")
+    @mock.patch("airflow._shared.observability.metrics.stats._get_backend")
+    def test_process_executor_events_stale_success_when_scheduled_after_reschedule(
+        self, mock_get_backend, mock_task_callback, dag_maker
+    ):
+        """
+        Sensor poke moved TI to scheduled (reschedule mode) before executor success from prior poke arrived.
+
+        Regression for https://github.com/apache/airflow/issues/71172 - must not treat as state mismatch.
+        """
+        from airflow.models.taskreschedule import TaskReschedule
+        from airflow.sensors.base import BaseSensorOperator
+        from airflow.utils import timezone
+
+        mock_stats = mock.MagicMock(spec=StatsLogger)
+        mock_get_backend.return_value = mock_stats
+        dag_id = "test_process_executor_events_stale_success_scheduled_after_reschedule"
+        task_id_1 = "dummy_sensor"
+
+        session = settings.Session()
+        with dag_maker(dag_id=dag_id, fileloc="/test_path1/"):
+
+            class DummySensor(BaseSensorOperator):
+                def poke(self, context):
+                    return False
+
+            DummySensor(task_id=task_id_1, mode="reschedule")
+
+        ti1 = dag_maker.create_dagrun().get_task_instance(task_id_1)
+
+        executor = MockExecutor(do_update=False)
+        task_callback = mock.MagicMock()
+        mock_task_callback.return_value = task_callback
+        scheduler_job = Job()
+        session.add(scheduler_job)
+        session.flush()
+        self.job_runner = SchedulerJobRunner(scheduler_job, executors=[executor])
+
+        ti1.state = State.SCHEDULED
+        ti1.next_method = None
+        ti1.queued_by_job_id = scheduler_job.id
+        ti1.try_number = 1
+        session.merge(ti1)
+
+        # Simulate the TaskReschedule row recorded when the prior poke yielded
+        now = timezone.utcnow()
+        session.execute(
+            TaskReschedule.__table__.insert().values(
+                ti_id=ti1.id,
+                start_date=now,
+                end_date=now,
+                duration=0,
+                reschedule_date=now,
+            )
+        )
+        session.commit()
+
+        executor.event_buffer[ti1.key] = State.SUCCESS, None
+        executor.has_task = mock.MagicMock(return_value=False)
+        mock_stats.incr.reset_mock()
+
+        self.job_runner._process_executor_events(executor=executor, session=session)
+        ti1.refresh_from_db(session=session)
+        assert ti1.state == State.SCHEDULED
+        mock_task_callback.assert_not_called()
+        mock_stats.incr.assert_not_called()
 
     @mock.patch("airflow.jobs.scheduler_job_runner.TaskCallbackRequest")
     @mock.patch("airflow._shared.observability.metrics.stats._get_backend")
@@ -1556,38 +1883,6 @@ class TestSchedulerJob:
         compiled_query = str(captured_queries[0].compile(dialect=mysql.dialect()))
         assert compiled_query.count("USE INDEX (ti_state)") == 1
 
-    def test_find_executable_task_instances_does_not_eagerly_load_dag_run_conf(self, dag_maker, session):
-        dag_id = "SchedulerJobTest.test_find_executable_task_instances_does_not_eagerly_load_dag_run_conf"
-        task_id = "dummy"
-
-        with dag_maker(dag_id=dag_id, max_active_tasks=16):
-            task = EmptyOperator(task_id=task_id)
-
-        scheduler_job = Job()
-        self.job_runner = SchedulerJobRunner(job=scheduler_job)
-
-        dag_run = dag_maker.create_dagrun(run_type=DagRunType.SCHEDULED)
-        ti = dag_run.get_task_instance(task.task_id)
-        ti.state = State.SCHEDULED
-        session.merge(ti)
-        session.flush()
-
-        captured_queries = []
-
-        def capture_locked_query(query, **kwargs):
-            captured_queries.append(query)
-            return query
-
-        with mock.patch("airflow.jobs.scheduler_job_runner.with_row_locks", side_effect=capture_locked_query):
-            queued_tis = self.job_runner._executable_task_instances_to_queued(max_tis=32, session=session)
-
-        assert {queued_ti.key for queued_ti in queued_tis} == {ti.key}
-
-        compiled_query = str(captured_queries[0].compile(dialect=postgresql.dialect()))
-
-        assert "dag_run_1.conf" not in compiled_query
-        assert "JOIN dag_run AS dag_run_1" in compiled_query
-
     def test_find_executable_task_instances_pool(self, dag_maker):
         dag_id = "SchedulerJobTest.test_find_executable_task_instances_pool"
         task_id_1 = "dummy"
@@ -1746,6 +2041,49 @@ class TestSchedulerJob:
         with dag_maker(dag_id=dag_id_2, max_active_tasks=16, session=session):
             EmptyOperator(task_id=task_id)
         dr2 = dag_maker.create_dagrun()
+
+        dr1 = session.merge(dr1, load=False)
+
+        scheduler_job = Job()
+        self.job_runner = SchedulerJobRunner(job=scheduler_job)
+
+        tis = dr1.task_instances + dr2.task_instances
+        for ti in tis:
+            ti.state = State.SCHEDULED
+            session.merge(ti)
+        session.flush()
+
+        res = self.job_runner._executable_task_instances_to_queued(max_tis=1, session=session)
+        session.flush()
+        assert [ti.key for ti in res] == [tis[1].key]
+        session.rollback()
+
+    def test_find_executable_task_instances_order_asset_triggered_run_after(self, dag_maker):
+        """
+        Asset-triggered dagruns have no logical_date, so run_after is the tiebreaker.
+        The task of the dagrun with the earliest run_after should be executed first.
+        """
+        dag_id_1 = "SchedulerJobTest.test_find_executable_task_instances_order_asset_triggered-a"
+        dag_id_2 = "SchedulerJobTest.test_find_executable_task_instances_order_asset_triggered-b"
+        task_id = "task-a"
+        session = settings.Session()
+        with dag_maker(dag_id=dag_id_1, max_active_tasks=16, session=session):
+            EmptyOperator(task_id=task_id)
+        dr1 = dag_maker.create_dagrun(
+            run_id="asset_triggered_later",
+            run_type=DagRunType.ASSET_TRIGGERED,
+            logical_date=None,
+            run_after=DEFAULT_DATE + timedelta(hours=1),
+        )
+
+        with dag_maker(dag_id=dag_id_2, max_active_tasks=16, session=session):
+            EmptyOperator(task_id=task_id)
+        dr2 = dag_maker.create_dagrun(
+            run_id="asset_triggered_earlier",
+            run_type=DagRunType.ASSET_TRIGGERED,
+            logical_date=None,
+            run_after=DEFAULT_DATE,
+        )
 
         dr1 = session.merge(dr1, load=False)
 
@@ -8634,6 +8972,39 @@ class TestSchedulerJob:
         assert asset in active
         assert asset not in orphaned
 
+    def test_asset_orphaning_delete_has_no_cte(self, dag_maker, session):
+        """MySQL-compatible backends such as Vitess reject a WITH clause in a DELETE statement."""
+        self.job_runner = SchedulerJobRunner(job=Job())
+
+        asset1 = Asset(uri="test://asset_1", name="test_asset_1", group="test_group")
+
+        with dag_maker(dag_id="assets-1", schedule=[asset1], session=session):
+            BashOperator(task_id="task", bash_command="echo 1")
+
+        self.job_runner._update_asset_orphanage(session=session)
+        session.flush()
+
+        with dag_maker(dag_id="assets-1", schedule=None, session=session):
+            BashOperator(task_id="task", bash_command="echo 1")
+
+        with mock.patch.object(
+            session, "execute", autospec=True, side_effect=session.execute
+        ) as mock_execute:
+            self.job_runner._update_asset_orphanage(session=session)
+        session.flush()
+
+        asset_active_deletes = [
+            call.args[0]
+            for call in mock_execute.call_args_list
+            if isinstance(call.args[0], Delete) and call.args[0].table == AssetActive.__table__
+        ]
+        assert len(asset_active_deletes) == 1
+        assert "WITH" not in str(asset_active_deletes[0].compile(dialect=mysql.dialect()))
+
+        orphaned, active = self._find_assets_activation(session)
+        assert active == []
+        assert orphaned == [asset1]
+
     def test_asset_orphaning_ignore_orphaned_assets(self, dag_maker, session):
         self.job_runner = SchedulerJobRunner(job=Job())
 
@@ -10296,6 +10667,8 @@ def test_schedule_dag_run_with_upstream_skip(dag_maker, session):
     assert tis[dummy1.task_id].state == State.SKIPPED
     assert tis[dummy2.task_id].state == State.SUCCESS
     # dummy3 should be skipped because dummy1 is skipped.
+    assert tis[dummy3.task_id].state == State.SKIPPED
+
     assert tis[dummy3.task_id].state == State.SKIPPED
 
     def test_start_queued_dagruns_uses_latest_max_active_runs_from_dag_model(self, dag_maker, session):

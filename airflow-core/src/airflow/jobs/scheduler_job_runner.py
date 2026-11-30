@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from sqlalchemy import (
-    CTE,
+    Subquery,
     Text,
     and_,
     case,
@@ -107,6 +107,7 @@ from airflow.models.pool import normalize_pool_name_for_stats
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancekey import TaskInstanceKey
+from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.team import Team
 from airflow.models.trigger import TRIGGER_FAIL_REPR, Trigger, TriggerFailureReason, handle_event_submit
 from airflow.observability.metrics import stats_utils
@@ -154,6 +155,13 @@ DM = DagModel
 
 TASK_STUCK_IN_QUEUED_RESCHEDULE_EVENT = "stuck in queued reschedule"
 """:meta private:"""
+
+EXECUTOR_CALLBACK_EVENT_STATES = (CallbackState.RUNNING, CallbackState.FAILED, CallbackState.SUCCESS)
+"""
+Callback states reported by executors that the scheduler writes to the Callback row.
+
+:meta private:
+"""
 
 SCHEDULER_DAG_CACHE_SIZE = 512
 """
@@ -648,7 +656,6 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 .join(TI.dag_run)
                 .where(DR.state == DagRunState.RUNNING)
                 .join(TI.dag_model)
-                .where(~DM.is_paused)
                 .where(TI.state == TaskInstanceState.SCHEDULED)
                 .where(DM.bundle_name.is_not(None))
                 .join(
@@ -662,7 +669,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 .where(
                     func.coalesce(dr_task_concurrency_subquery.c.task_per_dr_count, 0) < DM.max_active_tasks
                 )
-                .order_by(-TI.priority_weight, DR.logical_date, TI.map_index)
+                .order_by(-TI.priority_weight, func.coalesce(DR.logical_date, DR.run_after), TI.map_index)
             )
 
             # Starvation filters should be applied before computing the row_num based on the
@@ -696,7 +703,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     DM.max_active_tasks.label("dr_max_active_tasks"),
                     # Create columns for the order_by checks here for sqlite.
                     TI.priority_weight.label("priority_weight_for_ordering"),
-                    DR.logical_date.label("logical_date_for_ordering"),
+                    func.coalesce(DR.logical_date, DR.run_after).label("logical_date_for_ordering"),
                     TI.map_index.label("map_index_for_ordering"),
                 )
             ).subquery()
@@ -1301,6 +1308,90 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             session=session,
         )
 
+    def _process_executor_callback_events(self, executor: BaseExecutor) -> bool:
+        """
+        Commit executor callback events before removing them from the event buffer.
+
+        Callback events are read from the buffer without removing them, written in their
+        own transaction (retried on transient DB errors), and removed only after that
+        transaction commits. If the retries run out, the events stay in the buffer and
+        are retried on the next scheduler loop.
+
+        Callbacks get their own transaction because, unlike task instances, nothing else
+        moves a Callback row out of QUEUED/RUNNING: a lost event would leave the row stuck
+        permanently.
+
+        :param executor: The executor whose callback events should be processed
+        :return: True if all callback events were committed (or there were none),
+            False if the commit failed after all retries.
+        """
+        pending: dict[CallbackKey, tuple[Any, Any]] = {
+            key: value
+            for key, value in executor.event_buffer.items()
+            if isinstance(key, CallbackKey) and value[0] in EXECUTOR_CALLBACK_EVENT_STATES
+        }
+        if not pending:
+            return True
+
+        try:
+            for attempt in run_with_db_retries(logger=self.log):
+                with attempt, create_session() as session:
+                    self._apply_callback_events(pending, session)
+        except DBAPIError:
+            self.log.warning(
+                "Could not commit %d executor callback event(s) for %s after %d attempts; "
+                "keeping them in the event buffer to retry on the next scheduler loop",
+                len(pending),
+                executor,
+                MAX_DB_RETRIES,
+                exc_info=True,
+            )
+            stats.incr("scheduler.executor_callback_events.commit_failed")
+            return False
+
+        # Committed: now it is safe to remove them from the buffer.
+        for key in pending:
+            executor.event_buffer.pop(key, None)
+        return True
+
+    @classmethod
+    def _apply_callback_events(
+        cls,
+        callback_events: dict[CallbackKey, tuple[Any, Any]],
+        session: Session,
+    ) -> None:
+        """
+        Write executor callback events to the Callback rows in ``session``.
+
+        Does not commit. Replaying the same events is safe: each one is a plain
+        state assignment with no side effects, so a retried transaction cannot
+        do anything twice.
+
+        :param callback_events: Mapping of callback key to ``(state, info)``
+        :param session: Database session to write the updates to
+        """
+        for callback_id, (state, info) in callback_events.items():
+            callback = session.get(Callback, UUID(str(callback_id)))
+            if not callback:
+                # Only possible if the callback was deleted mid-execution
+                # (e.g. cascade delete from DagRun deletion).
+                cls.logger().warning(
+                    "Callback %s not found in database (may have been cascade deleted)", callback_id
+                )
+                continue
+
+            if state == CallbackState.RUNNING:
+                callback.state = CallbackState.RUNNING
+                cls.logger().info("Callback %s is currently running", callback_id)
+            elif state == CallbackState.SUCCESS:
+                callback.state = CallbackState.SUCCESS
+                cls.logger().info("Callback %s completed successfully", callback_id)
+            elif state == CallbackState.FAILED:
+                callback.state = CallbackState.FAILED
+                callback.output = str(info) if info else "Execution failed"
+                cls.logger().error("Callback %s failed: %s", callback_id, callback.output)
+            session.add(callback)
+
     @classmethod
     def process_executor_events(
         cls, executor: BaseExecutor, job_id: int | None, scheduler_dag_bag: DBDagBag, session: Session
@@ -1367,34 +1458,19 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 cls.logger().debug("Draining executor event with state %s for connection test %s", state, key)
             elif isinstance(key, CallbackKey):
                 cls.logger().info("Received executor event with state %s for callback %s", state, key)
-                if state in (CallbackState.RUNNING, CallbackState.FAILED, CallbackState.SUCCESS):
+                if state in EXECUTOR_CALLBACK_EVENT_STATES:
                     callback_keys_with_events.append(key)
             else:
                 cls.logger().error("Unknown workload key type in event buffer: %r", key)
 
-        # Handle callback state events
-        for callback_id in callback_keys_with_events:
-            state, info = event_buffer.pop(callback_id)
-            callback = session.get(Callback, UUID(str(callback_id)))
-            if not callback:
-                # This should not normally happen - we just received an event for this callback.
-                # Only possible if callback was deleted mid-execution (e.g., cascade delete from DagRun deletion).
-                cls.logger().warning(
-                    "Callback %s not found in database (may have been cascade deleted)", callback_id
-                )
-                continue
-
-            if state == CallbackState.RUNNING:
-                callback.state = CallbackState.RUNNING
-                cls.logger().info("Callback %s is currently running", callback_id)
-            elif state == CallbackState.SUCCESS:
-                callback.state = CallbackState.SUCCESS
-                cls.logger().info("Callback %s completed successfully", callback_id)
-            elif state == CallbackState.FAILED:
-                callback.state = CallbackState.FAILED
-                callback.output = str(info) if info else "Execution failed"
-                cls.logger().error("Callback %s failed: %s", callback_id, callback.output)
-            session.add(callback)
+        # Handle callback state events. In the scheduler loop these have normally been
+        # committed and removed already by _process_executor_callback_events, so this
+        # only runs for callers like dag.test() that call process_executor_events directly.
+        if callback_keys_with_events:
+            cls._apply_callback_events(
+                {key: event_buffer.pop(key) for key in callback_keys_with_events},
+                session,
+            )
 
         # Return if no finished tasks
         if not tis_with_right_state:
@@ -1504,6 +1580,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ti.state == TaskInstanceState.RUNNING
                     and state == TaskInstanceState.SUCCESS
                     and ti.next_method is None
+                )
+                or (
+                    # Reschedule-mode sensor: scheduler moved TI to scheduled or queued
+                    # for next poke before the executor success from the prior poke was drained.
+                    ti.state in (TaskInstanceState.SCHEDULED, TaskInstanceState.QUEUED)
+                    and state == TaskInstanceState.SUCCESS
+                    and ti.next_method is None
+                    and session.query(
+                        session.query(TaskReschedule).filter(TaskReschedule.ti_id == ti.id).exists()
+                    ).scalar()
                 )
             )
 
@@ -1831,12 +1917,24 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ):
                         executor.heartbeat()
 
-                with create_session() as session:
-                    num_finished_events = 0
-                    for executor in self.executors:
-                        num_finished_events += self._process_executor_events(
-                            executor=executor, session=session
-                        )
+                # Commit callback events first, in their own transaction, and remove
+                # them only after the commit succeeds (see _process_executor_callback_events).
+                callback_events_committed = True
+                for executor in self.executors:
+                    if not self._process_executor_callback_events(executor):
+                        callback_events_committed = False
+
+                num_finished_events = 0
+                if callback_events_committed:
+                    with create_session() as session:
+                        for executor in self.executors:
+                            num_finished_events += self._process_executor_events(
+                                executor=executor, session=session
+                            )
+                else:
+                    # The DB is failing. Leave task events in the buffer too, so nothing is
+                    # drained this loop; both kinds are retried on the next loop.
+                    self.log.warning("Skipping executor task-event processing this loop")
 
                 for executor in self.executors:
                     try:
@@ -2772,6 +2870,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ),
                 )
 
+            if dag_run.bundle_version is not None and dag_run.created_dag_version_id is None:
+                self.log.error(
+                    "Queued DagRun '%s' for DAG '%s' has an unresolvable pinned version "
+                    "(bundle_version=%s, created_dag_version_id=None); marking run as failed",
+                    dag_run.run_id,
+                    dag_run.dag_id,
+                    dag_run.bundle_version,
+                )
+                dag_run.set_state(DagRunState.FAILED)
+
         # cache saves time during scheduling of many dag_runs for same dag
         cached_get_dag: Callable[[DagRun], SerializedDAG | None] = lru_cache()(
             partial(self.scheduler_dag_bag.get_dag_for_run, session=session)
@@ -2884,7 +2992,22 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 default=None,
             )
             for task_instance in unfinished_task_instances:
-                task_instance.state = TaskInstanceState.SKIPPED
+                # Check if call_on_kill_on_dagrun_timeout is enabled on DAG or Task
+                task_obj = (
+                    dag.get_task(task_instance.task_id) if dag.has_task(task_instance.task_id) else None
+                )
+                should_call_on_kill = getattr(dag, "call_on_kill_on_dagrun_timeout", True) or getattr(
+                    task_obj, "call_on_kill_on_dagrun_timeout", False
+                )
+
+                if should_call_on_kill and task_instance.state == TaskInstanceState.RUNNING:
+                    task_instance.state = TaskInstanceState.FAILED
+                    # Dispatch termination request to the excutor to trigger local on_kill() on worker
+                    if hasattr(self.job, "executor") and self.job.executor:
+                        self.job.executor.terminate(task_instance)
+                else:
+                    task_instance.state = TaskInstanceState.SKIPPED
+
                 session.merge(task_instance)
             session.flush()
             self.log.info("Run %s of %s has timed-out", dag_run.run_id, dag_run.dag_id)
@@ -3739,15 +3862,15 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             .group_by(AssetModel.id)
         )
 
-        orphan_query = asset_reference_query.having(orphaned).cte()
-        activate_query = asset_reference_query.having(~orphaned).cte()
+        orphan_query = asset_reference_query.having(orphaned).subquery()
+        activate_query = asset_reference_query.having(~orphaned).subquery()
 
         self._orphan_unreferenced_assets(orphan_query, session=session)
         self._activate_referenced_assets(activate_query, session=session)
         self._cleanup_orphaned_asset_state_store(session=session)
 
     @staticmethod
-    def _orphan_unreferenced_assets(assets_query: CTE, *, session: Session) -> None:
+    def _orphan_unreferenced_assets(assets_query: Subquery, *, session: Session) -> None:
         deleted_orphaned_assets = session.execute(
             delete(AssetActive).where(
                 exists().where(
@@ -3759,7 +3882,7 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
         stats.gauge("asset.orphaned", max(getattr(deleted_orphaned_assets, "rowcount", 0), 0))
 
     @staticmethod
-    def _activate_referenced_assets(assets_query: CTE, *, session: Session) -> None:
+    def _activate_referenced_assets(assets_query: Subquery, *, session: Session) -> None:
         active_assets_query = select(AssetActive.name, AssetActive.uri).join(
             assets_query,
             and_(AssetActive.name == assets_query.c.name, AssetActive.uri == assets_query.c.uri),

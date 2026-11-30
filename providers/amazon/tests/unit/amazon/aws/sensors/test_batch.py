@@ -92,6 +92,38 @@ class TestBatchSensor:
             deferrable_batch_sensor.execute({})
         assert isinstance(exc.value.trigger, BatchJobTrigger), "Trigger is not a BatchJobTrigger"
 
+    def test_execute_defers_with_hook_config(self):
+        sensor = BatchSensor(
+            task_id=TASK_ID,
+            job_id=JOB_ID,
+            deferrable=True,
+            region_name=AWS_REGION,
+            verify="/path/to/ca.pem",
+            botocore_config={"retries": {"max_attempts": 5}},
+        )
+        with pytest.raises(TaskDeferred) as deferred:
+            sensor.execute({})
+
+        payload = deferred.value.trigger.serialize()[1]
+        assert payload["region_name"] == AWS_REGION
+        assert payload["verify"] == "/path/to/ca.pem"
+        assert payload["botocore_config"] == {"retries": {"max_attempts": 5}}
+
+    def test_execute_defers_without_hook_config(self):
+        sensor = BatchSensor(
+            task_id=TASK_ID,
+            job_id=JOB_ID,
+            deferrable=True,
+            region_name=AWS_REGION,
+        )
+        with pytest.raises(TaskDeferred) as deferred:
+            sensor.execute({})
+
+        payload = deferred.value.trigger.serialize()[1]
+        assert payload["region_name"] == AWS_REGION
+        assert "verify" not in payload
+        assert "botocore_config" not in payload
+
     def test_execute_failure_in_deferrable_mode(self, deferrable_batch_sensor: BatchSensor):
         """Tests that an AirflowException is raised in case of error event"""
 

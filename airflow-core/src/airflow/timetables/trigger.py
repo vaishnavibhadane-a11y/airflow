@@ -598,3 +598,11 @@ class CronPartitionTimetable(CronTriggerTimetable):
             suffix = f"{suffix}__{partition_key}"
         suffix = f"{suffix}__{get_random_string()}"
         return run_type.generate_run_id(suffix=suffix)
+
+    
+    def _compute_current_partition_key(self, now: DateTime) -> str:
+        aligned_run_date = self._align_to_prev(coerce_datetime(now))
+        _, partition_key = self._get_partition_info(
+            run_date=aligned_run_date,)
+        return partition_key    
+

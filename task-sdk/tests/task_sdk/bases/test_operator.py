@@ -127,6 +127,17 @@ class TestBaseOperator:
         with pytest.raises(TypeError, match="keyword arguments"):
             BaseOperator("task_id")
 
+    def test_depends_on_previous_task_ids_reject_a_bare_string(self):
+        with pytest.raises(TypeError, match="not a single string"):
+            BaseOperator(task_id="task", depends_on_previous_task_ids="other_task")
+
+    def test_depends_on_previous_task_ids_is_copied(self):
+        task_ids = ["other_task"]
+        task = BaseOperator(task_id="task", depends_on_previous_task_ids=task_ids)
+        task_ids.append("changed_later")
+
+        assert task.depends_on_previous_task_ids == ["other_task"]
+
     def test_missing_kwarg(self):
         with pytest.raises(TypeError, match="missing keyword argument"):
             FakeOperator(task_id="task_id")

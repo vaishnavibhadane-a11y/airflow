@@ -22,6 +22,8 @@ from sqlalchemy import select, update
 
 from airflow.models.asset import (
     AssetAliasModel,
+    AssetEvent,
+    AssetEventType,
     AssetModel,
     DagScheduleAssetAliasReference,
     DagScheduleAssetNameReference,
@@ -163,3 +165,23 @@ def test_remove_reference_for_inactive_dag(
     _simulate_soft_dag_deletion("test2")
     remove_references_to_deleted_dags(session=session)
     assert set(session.execute(select_stmt)) == set()
+
+
+@pytest.mark.parametrize(
+    ("source_dag_id", "extra", "expected"),
+    [
+        pytest.param("producer", {}, AssetEventType.SCHEDULER, id="task-produced"),
+        pytest.param("producer", {"from_rest_api": True}, AssetEventType.SCHEDULER, id="source-dag-wins"),
+        pytest.param("producer", {"payload": 1}, AssetEventType.SCHEDULER, id="task-with-outlet-extra"),
+        pytest.param(None, {"from_rest_api": True, "foo": "bar"}, AssetEventType.MANUAL, id="rest-api"),
+        pytest.param(
+            None, {"from_trigger": True, "payload": "x"}, AssetEventType.ASSET_WATCHER, id="watcher"
+        ),
+        pytest.param(None, {"from_rest_api": "true"}, None, id="flag-must-be-a-real-boolean"),
+        pytest.param(None, {}, None, id="unknown"),
+    ],
+)
+def test_asset_event_type_is_derived_from_existing_fields(source_dag_id, extra, expected):
+    event = AssetEvent(asset_id=1, source_dag_id=source_dag_id, extra=extra)
+
+    assert event.event_type == expected

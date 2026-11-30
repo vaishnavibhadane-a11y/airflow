@@ -275,10 +275,11 @@ The Execution API defines two token scopes with different lifetimes:
    allows tasks to remain valid while waiting in executor queues before execution
    begins. When a worker calls the ``/run`` endpoint with a ``workload`` token, the
    server issues a fresh ``execution``-scoped token in the ``Refreshed-API-Token``
-   response header. Lifetime equals ``[scheduler] task_queued_timeout`` (default
-   600 seconds) — the same timeout the scheduler uses to reap queue-starved tasks —
-   so tuning ``task_queued_timeout`` also widens the window a task can wait in a
-   backed-up queue before its workload token expires.
+   response header. The lifetime is set by ``[execution_api] workload_token_expiration_time``.
+   If that setting is not set, it falls back to ``[scheduler] task_queued_timeout``
+   (default 600 seconds), which is also the timeout the scheduler uses to reap queue-starved tasks.
+   When ``workload_token_expiration_time`` is set, the two settings are independent,
+   so changing ``task_queued_timeout`` no longer changes the workload token lifetime.
 
 **execution**
    A short-lived token (default 10 minutes) accepted by all Execution API endpoints.
@@ -294,9 +295,10 @@ Token delivery to workers
 
 The token flows through the execution stack as follows:
 
-1. **Scheduler** generates a ``workload``-scoped token (lifetime equals
-   ``[scheduler] task_queued_timeout``, default 600 seconds) and embeds it in the workload
-   JSON payload that it passes to **Executor**.
+1. **Scheduler** generates a ``workload``-scoped token (lifetime comes from
+   ``[execution_api] workload_token_expiration_time``, or from
+   ``[scheduler] task_queued_timeout`` if that is unset, default 600 seconds)
+   and embeds it in the workload JSON payload that it passes to **Executor**.
 2. The workload JSON is passed to the worker process (via the executor-specific mechanism:
    Celery message, Kubernetes Pod spec, local subprocess arguments, etc.).
 3. The worker's ``execute_workload()`` function reads the workload JSON and extracts the token.
@@ -318,7 +320,7 @@ The token flows through the execution stack as follows:
         participant API as Execution API
 
         Note over SCH: Task ready to dispatch
-        SCH->>SCH: generate workload token<br/>scope=workload<br/>exp = task_queued_timeout
+        SCH->>SCH: generate workload token<br/>scope=workload<br/>exp = workload_token_expiration_time
         SCH->>EXE: workload JSON<br/>(includes token)
         Note over EXE: Task waits in queue<br/>(can be minutes)
         EXE->>WRK: dispatch (workload JSON)
@@ -407,17 +409,17 @@ expiry. The token must be valid at the start of the request for refresh to occur
    the ``BearerAuth`` instance for subsequent requests.
 
 The middleware only refreshes ``execution``-scoped tokens. ``workload``-scoped tokens are
-sized to span the queued-timeout window and are explicitly skipped by the middleware —
-they are designed to survive executor queue wait times without needing refresh. This
-ensures long-running tasks do not lose API access without requiring the worker to
-re-authenticate.
+sized to cover the time a task can wait in the executor queue, as configured by ``workload_token_expiration_time``,
+and are explicitly skipped by the middleware — they are designed to survive executor
+queue wait times without needing refresh. This ensures long-running tasks do not lose API
+access without requiring the worker to re-authenticate.
 
 No token revocation (Execution API)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Execution API tokens are not subject to revocation. ``execution``-scoped tokens are short-lived
 (default 10 minutes) and automatically refreshed by the ``JWTReissueMiddleware``.
-``workload``-scoped tokens (tracking ``[scheduler] task_queued_timeout``) are not refreshed —
+``workload``-scoped tokens (lifetime set by ``[execution_api] workload_token_expiration_time``) are not refreshed —
 they expire naturally after their validity period. Revocation is not part of the Execution API
 security model.
 
@@ -434,8 +436,8 @@ Default timings (Execution API)
      - Default
    * - ``[execution_api] jwt_expiration_time``
      - 600 seconds (10 minutes)
-   * - Workload token lifetime (derived)
-     - ``[scheduler] task_queued_timeout`` (default 600 seconds)
+   * - Workload token lifetime
+     - ``[execution_api] workload_token_expiration_time`` (default unset; falls back to ``[scheduler] task_queued_timeout``, default 600 seconds)
    * - ``[execution_api] jwt_audience``
      - ``urn:airflow.apache.org:task``
    * - Token refresh threshold
@@ -538,9 +540,12 @@ All JWT-related configuration parameters:
    * - ``[execution_api] jwt_expiration_time``
      - 600 (10 min)
      - Execution API ``execution``-scoped token lifetime in seconds.
+   * - ``[execution_api] workload_token_expiration_time``
+     - unset (uses [scheduler] task_queued_timeout)
+     - Lifetime in seconds of the ``workload``-scoped token; must be greater than 0.
    * - ``[scheduler] task_queued_timeout``
      - 600.0 (10 min)
-     - Queue-starvation timeout. Also sets the ``workload``-scoped token lifetime to the same value.
+     - Queue-starvation timeout, also used as the ``workload``-scoped token lifetime when ``workload_token_expiration_time`` is not set.
    * - ``[execution_api] jwt_audience``
      - ``urn:airflow.apache.org:task``
      - Audience claim for Execution API tokens.

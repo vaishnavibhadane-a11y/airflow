@@ -24,6 +24,7 @@ from airflow.sdk.definitions.connection import Connection
 from airflow.sdk.execution_time.cache import SecretCache
 from airflow.sdk.execution_time.comms import ConnectionResult, VariableResult
 from airflow.sdk.execution_time.context import (
+    _CURRENT_TEAM_NAME,
     _delete_variable,
     _get_connection,
     _get_variable,
@@ -79,12 +80,31 @@ class TestConnectionCacheIntegration:
         result = _get_connection(conn_id)
         assert result.conn_id == conn_id
         assert result.conn_type == "mysql"
-        mock_backend.get_connection.assert_called_once_with(conn_id=conn_id)
+        mock_backend.get_connection.assert_called_once_with(team_name=None, conn_id=conn_id)
 
         cached_uri = SecretCache.get_connection_uri(conn_id)
         cached_conn = Connection.from_uri(cached_uri, conn_id=conn_id)
         assert cached_conn.conn_type == "mysql"
         assert cached_conn.host == "host"
+
+    @patch("airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded")
+    def test_get_connection_passes_team_name_to_backend(self, mock_ensure_backends):
+        conn_id = "test_conn"
+        conn = Connection(conn_id=conn_id, conn_type="mysql", host="host")
+
+        mock_backend = MagicMock(spec=["get_connection"])
+        mock_backend.get_connection.return_value = conn
+        mock_ensure_backends.return_value = [mock_backend]
+
+        token = _CURRENT_TEAM_NAME.set("finance")
+        try:
+            result = _get_connection(conn_id)
+        finally:
+            _CURRENT_TEAM_NAME.reset(token)
+
+        assert result.conn_id == conn_id
+        mock_backend.get_connection.assert_called_once_with(team_name="finance", conn_id=conn_id)
+        assert SecretCache.get_connection_uri(conn_id, team_name="finance")
 
     @patch("airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded")
     def test_get_connection_from_api(self, mock_ensure_backends, mock_supervisor_comms):
@@ -180,9 +200,28 @@ class TestVariableCacheIntegration:
 
         result = _get_variable(key, deserialize_json=False)
         assert result == value
-        mock_backend.get_variable.assert_called_once_with(key=key)
+        mock_backend.get_variable.assert_called_once_with(team_name=None, key=key)
         cached_value = SecretCache.get_variable(key)
         assert cached_value == value
+
+    @patch("airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded")
+    def test_get_variable_passes_team_name_to_backend(self, mock_ensure_backends):
+        key = "test_key"
+        value = "test_value"
+
+        mock_backend = MagicMock(spec=["get_variable"])
+        mock_backend.get_variable.return_value = value
+        mock_ensure_backends.return_value = [mock_backend]
+
+        token = _CURRENT_TEAM_NAME.set("finance")
+        try:
+            result = _get_variable(key, deserialize_json=False)
+        finally:
+            _CURRENT_TEAM_NAME.reset(token)
+
+        assert result == value
+        mock_backend.get_variable.assert_called_once_with(team_name="finance", key=key)
+        assert SecretCache.get_variable(key, team_name="finance") == value
 
     @patch("airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded")
     def test_get_variable_from_api_saves_to_cache(self, mock_ensure_backends, mock_supervisor_comms):

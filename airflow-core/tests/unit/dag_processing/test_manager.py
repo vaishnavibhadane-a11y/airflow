@@ -1488,6 +1488,7 @@ class TestDagFileProcessorManager:
 
         with conf_vars({("logging", "dag_processor_log_target"): log_target}):
             manager = DagFileProcessorManager(max_runs=1, processor_timeout=60)
+            manager._get_team_name = mock.Mock(return_value="finance")
             dag_file = DagFileInfo(
                 bundle_name="testing", rel_path=Path("my_dag.py"), bundle_path=Path("/tmp")
             )
@@ -1496,6 +1497,7 @@ class TestDagFileProcessorManager:
 
         _, kwargs = mock_start.call_args
         assert kwargs["subprocess_logs_to_stdout"] is expected_subprocess_logs_to_stdout
+        assert kwargs["team_name"] == "finance"
 
     def test_terminate_orphan_processes_kills_then_closes_processor(self):
         manager = DagFileProcessorManager(max_runs=1)
@@ -1756,6 +1758,7 @@ class TestDagFileProcessorManager:
                     "file": "/opt/airflow/dags/test_dag.py",
                     "bundle_path": "/opt/airflow/dags",
                     "bundle_name": "testing",
+                    "team_name": None,
                     "callback_requests": [],
                     "type": "DagFileParseRequest",
                 },
@@ -1777,6 +1780,7 @@ class TestDagFileProcessorManager:
                     "file": "/opt/airflow/dags/dag_callback_dag.py",
                     "bundle_path": "/opt/airflow/dags",
                     "bundle_name": "testing",
+                    "team_name": None,
                     "callback_requests": [
                         {
                             "filepath": "dag_callback_dag.py",
@@ -1800,7 +1804,11 @@ class TestDagFileProcessorManager:
 
         processor, read_socket = self.mock_processor()
         processor._on_child_started(
-            callbacks, path, bundle_path=Path("/opt/airflow/dags"), bundle_name="testing"
+            callbacks,
+            path,
+            bundle_path=Path("/opt/airflow/dags"),
+            bundle_name="testing",
+            team_name=None,
         )
 
         read_socket.settimeout(0.1)
@@ -2350,6 +2358,7 @@ class TestDagFileProcessorManager:
                     path=Path(dag2_path.bundle_path, dag2_path.rel_path),
                     bundle_path=dag2_path.bundle_path,
                     bundle_name="testing",
+                    team_name=None,
                     dag_file_rel_path=str(dag2_path.rel_path),
                     callbacks=[dag2_req1],
                     selector=mock.ANY,
@@ -2363,6 +2372,7 @@ class TestDagFileProcessorManager:
                     path=Path(dag1_path.bundle_path, dag1_path.rel_path),
                     bundle_path=dag1_path.bundle_path,
                     bundle_name="testing",
+                    team_name=None,
                     dag_file_rel_path=str(dag1_path.rel_path),
                     callbacks=[dag1_req1, dag1_req2],
                     selector=mock.ANY,
@@ -3530,6 +3540,44 @@ class TestDagFileProcessorManager:
 
 class TestMultiTeamMetrics:
     """Tests for team_name tag on dag processing metrics in multi-team mode."""
+
+    @pytest.mark.parametrize("multi_team", [False, True], ids=["without_team", "with_team"])
+    @mock.patch.object(DagBundleModel, "get_team_names", autospec=True, return_value={"testing": "analytics"})
+    @mock.patch.object(DagFileProcessorManager, "handle_parsing_result", autospec=True)
+    @mock.patch("airflow.dag_processing.manager.stats.decr", autospec=True)
+    def test_collect_results_decrements_once_per_finished_process(
+        self, mock_decr, mock_handle, mock_get_team_names, multi_team
+    ):
+        manager = DagFileProcessorManager(max_runs=1)
+        manager._multi_team = multi_team
+        finished, running = _get_file_infos(["sales/orders.py", "running.py"])
+        unassigned = DagFileInfo(
+            bundle_name="shared", rel_path=Path("inventory.py"), bundle_path=TEST_DAGS_FOLDER
+        )
+        manager._processors = {
+            finished: MagicMock(spec=DagFileProcessorProcess, is_ready=True),
+            running: MagicMock(spec=DagFileProcessorProcess, is_ready=False),
+            unassigned: MagicMock(spec=DagFileProcessorProcess, is_ready=True),
+        }
+
+        manager._collect_results()
+        manager._collect_results()
+
+        tags = {"file_path": "sales_orders.py", "action": "finish"}
+        if multi_team:
+            tags["team_name"] = "analytics"
+            mock_get_team_names.assert_called_once()
+            assert set(mock_get_team_names.call_args.args[0]) == {"testing", "shared"}
+        else:
+            mock_get_team_names.assert_not_called()
+        assert mock_decr.call_count == 2
+        mock_decr.assert_has_calls(
+            [
+                mock.call("dag_processing.processes", tags=tags),
+                mock.call("dag_processing.processes", tags={"file_path": "inventory.py", "action": "finish"}),
+            ],
+            any_order=True,
+        )
 
     def mock_processor(self, start_time: float | None = None) -> DagFileProcessorProcess:
         proc = MagicMock()

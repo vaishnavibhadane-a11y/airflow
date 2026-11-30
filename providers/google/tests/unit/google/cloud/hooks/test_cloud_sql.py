@@ -42,6 +42,7 @@ if AIRFLOW_V_3_1_PLUS:
 else:
     from airflow.models import Connection  # type: ignore[assignment,attr-defined,no-redef]
 from airflow.providers.google.cloud.hooks.cloud_sql import (
+    STDOUT,
     CloudSQLAsyncHook,
     CloudSQLDatabaseHook,
     CloudSQLHook,
@@ -1682,6 +1683,22 @@ class TestCloudSqlDatabaseQueryHook:
         assert connection.schema == "testdb"
 
     @mock.patch("airflow.providers.google.cloud.hooks.cloud_sql.CloudSQLDatabaseHook.get_connection")
+    def test_hook_with_v2_proxy_tcp_instance_specification(self, get_connection):
+        uri = (
+            "gcpcloudsql://user:password@127.0.0.1:3200/testdb?database_type=postgres&"
+            "project_id=example-project&location=europe-west1&instance=testdb&"
+            "use_proxy=True&sql_proxy_use_tcp=True&sql_proxy_major_version=2"
+        )
+        get_connection.side_effect = [_connection_from_uri(uri)]
+
+        hook = CloudSQLDatabaseHook()
+        hook.sql_proxy_tcp_port = 3306
+
+        assert hook._get_sqlproxy_instance_specification() == (
+            "example-project:europe-west1:testdb?port=3306"
+        )
+
+    @mock.patch("airflow.providers.google.cloud.hooks.cloud_sql.CloudSQLDatabaseHook.get_connection")
     def test_hook_with_proxy_iam_postgres_tcp(self, get_connection):
         uri = (
             "gcpcloudsql://service-account%40project.iam.gserviceaccount.com:@127.0.0.1:5432/"
@@ -1880,6 +1897,124 @@ class TestCloudSqlProxyRunner:
         )
         assert runner._get_sql_proxy_download_url() == download_url
 
+    @mock.patch("airflow.providers.google.cloud.hooks.cloud_sql.Popen")
+    def test_cloud_sql_proxy_runner_v2_startup_readiness(self, mock_popen, tmp_path):
+        runner = CloudSqlProxyRunner(
+            path_prefix=str(tmp_path / "proxy"),
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_major_version=2,
+            sql_proxy_version="v2.26.3",
+        )
+
+        mock_process = mock_popen.return_value
+        mock_process.pid = 1234
+        mock_process.stdout.readline.return_value = (
+            b"The proxy has started successfully and is ready for new connections!\n"
+        )
+        mock_process.poll.return_value = None
+
+        with mock.patch.object(runner, "_download_sql_proxy_if_needed"):
+            with mock.patch.object(runner, "_get_credential_parameters", return_value=[]):
+                runner.start_proxy()
+
+        assert runner.sql_proxy_process is mock_process
+        assert mock_popen.call_args.kwargs["stderr"] == STDOUT
+
+    def test_cloud_sql_proxy_runner_v2_version_ok(self):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_version="v2.26.3",
+            sql_proxy_major_version=2,
+        )
+
+        expected_url = (
+            "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/"
+            f"v2.26.3/cloud-sql-proxy.{platform.system().lower()}.{get_processor()}"
+        )
+
+        assert runner._get_sql_proxy_download_url() == expected_url
+
+    @mock.patch("airflow.providers.google.cloud.hooks.cloud_sql.subprocess.check_output")
+    @mock.patch.object(CloudSqlProxyRunner, "_download_sql_proxy_if_needed")
+    @mock.patch.object(CloudSqlProxyRunner, "_get_credential_parameters", return_value=[])
+    def test_cloud_sql_proxy_runner_v2_get_proxy_version(
+        self, mock_credentials, mock_download, mock_check_output
+    ):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_major_version=2,
+        )
+        mock_check_output.return_value = b"cloud-sql-proxy version 2.26.3\n"
+
+        assert runner.get_proxy_version() == "2.26.3"
+
+    def test_cloud_sql_proxy_runner_v2_version_nok(self):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_version="v1.23.0",
+            sql_proxy_major_version=2,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="The sql_proxy_version should match the regular expression",
+        ):
+            runner._get_sql_proxy_download_url()
+
+    def test_cloud_sql_proxy_runner_unsupported_major_version(self):
+        with pytest.raises(
+            ValueError,
+            match="sql_proxy_major_version must be either 1 or 2",
+        ):
+            CloudSqlProxyRunner(
+                path_prefix="12345678",
+                instance_specification="project:us-east-1:instance",
+                sql_proxy_major_version=3,
+            )
+
+    def test_cloud_sql_proxy_runner_v2_version_missing(self):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_major_version=2,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="The sql_proxy_version must be specified",
+        ):
+            runner._get_sql_proxy_download_url()
+
+    def test_cloud_sql_proxy_runner_v2_command_line_parameters(self):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_major_version=2,
+        )
+
+        assert runner.command_line_parameters == [
+            "--unix-socket",
+            "12345678",
+            "project:us-east-1:instance",
+            "--auto-ip",
+        ]
+
+    def test_cloud_sql_proxy_runner_v2_tcp_command_line_parameters(self):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance?port=3306",
+            sql_proxy_major_version=2,
+            sql_proxy_use_tcp=True,
+        )
+
+        assert runner.command_line_parameters == [
+            "project:us-east-1:instance?port=3306",
+            "--auto-ip",
+        ]
+
     @pytest.mark.parametrize(
         "version",
         [
@@ -1906,6 +2041,17 @@ class TestCloudSqlProxyRunner:
         )
 
         assert "-enable_iam_login" in runner.command_line_parameters
+
+    def test_cloud_sql_proxy_runner_v2_adds_auto_iam_authn_flag(self):
+        runner = CloudSqlProxyRunner(
+            path_prefix="12345678",
+            instance_specification="project:us-east-1:instance",
+            sql_proxy_enable_iam_login=True,
+            sql_proxy_major_version=2,
+        )
+
+        assert "--auto-iam-authn" in runner.command_line_parameters
+        assert "-enable_iam_login" not in runner.command_line_parameters
 
     def test_cloud_sql_proxy_runner_does_not_add_enable_iam_login_by_default(self):
         runner = CloudSqlProxyRunner(
@@ -1961,6 +2107,29 @@ class TestCloudSqlProxyRunner:
         assert creds_path.exists()
         # Mask off the file-type bits, keep only the permission bits.
         assert stat.S_IMODE(creds_path.stat().st_mode) == 0o600
+
+    @mock.patch("airflow.providers.google.cloud.hooks.cloud_sql.GoogleBaseHook.get_connection")
+    def test_cloud_sql_proxy_runner_v2_credentials(self, get_connection, tmp_path):
+        keyfile_dict = {"type": "service_account", "private_key": "PRIVATE"}
+        connection = Connection(conn_id="google_conn", conn_type="google_cloud_platform")
+        extra = json.dumps({"keyfile_dict": json.dumps(keyfile_dict)})
+        if AIRFLOW_V_3_1_PLUS:
+            connection.extra = extra
+        else:
+            connection.set_extra(extra)
+        get_connection.return_value = connection
+
+        runner = CloudSqlProxyRunner(
+            path_prefix=str(tmp_path / "creds"),
+            instance_specification="project:us-east-1:instance",
+            gcp_conn_id="google_conn",
+            sql_proxy_major_version=2,
+        )
+
+        assert runner._get_credential_parameters() == [
+            "--credentials-file",
+            runner.credentials_path,
+        ]
 
 
 class TestCloudSQLAsyncHook:

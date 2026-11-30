@@ -510,6 +510,11 @@ class DAG:
             )
         ),
     )
+    call_on_kill_on_dagrun_timeout: bool = attrs.field(
+        default=True,
+        kw_only=True,
+        validator=attrs.validators.instance_of(bool),
+    )
 
     sla_miss_callback: None = attrs.field(default=None)
     catchup: bool = attrs.field(
@@ -763,6 +768,7 @@ class DAG:
         """
         self.timetable.validate()
         self.validate_setup_teardown()
+        self.validate_depends_on_previous_task_ids()
 
         # We validate owner links on set, but since it's a dict it could be mutated without calling the
         # setter. Validate again here
@@ -782,6 +788,22 @@ class DAG:
                         # this is required to ensure consistent behavior of dag
                         # when clearing an indirect setup
                         raise ValueError("Setup tasks must be followed with trigger rule ALL_SUCCESS.")
+
+    def validate_depends_on_previous_task_ids(self):
+        """
+        Validate that every id in depends_on_previous_task_ids is a task in this Dag.
+
+        :meta private:
+        """
+        for task in self.tasks:
+            unknown_ids = [
+                task_id for task_id in task.depends_on_previous_task_ids if task_id not in self.task_dict
+            ]
+            if unknown_ids:
+                raise ValueError(
+                    f"Task {task.task_id!r} lists depends_on_previous_task_ids {unknown_ids} "
+                    "that are not tasks in this Dag."
+                )
 
     def param(self, name: str, default: Any = NOTSET) -> DagParam:
         """

@@ -1,0 +1,241 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+from __future__ import annotations
+
+import inspect
+import json
+import ssl
+import typing
+from threading import Thread
+
+import websocket
+from jupyter_core.utils import ensure_async, run_sync
+from jupyter_server.gateway.gateway_client import GatewayClient
+from jupyter_server.gateway.managers import GatewayKernelClient, GatewayKernelManager
+from jupyter_server.utils import url_path_join
+from papermill.clientwrap import PapermillNotebookClient
+from papermill.engines import NBClientEngine
+from papermill.utils import merge_kwargs, remove_args
+from tornado.escape import url_escape
+from traitlets import DottedObjectName, Type
+
+_DEFAULT_KERNEL_LAUNCH_TIMEOUT = GatewayClient.KERNEL_LAUNCH_TIMEOUT
+
+
+class PapermillGatewayKernelClient(GatewayKernelClient):
+    """
+    Gateway kernel client that authenticate the channels websocket.
+
+    Upstream ``start_channels`` opens the websocket without the auth headers used for REST calls and ignores ``validate_cert=False``
+    """
+
+    async def start_channels(self, shell=True, iopub=True, stdin=True, hb=True, control=True):
+
+        ws_url = url_path_join(
+            GatewayClient.instance().ws_url or "",
+            GatewayClient.instance().kernels_endpoint,
+            url_escape(typing.cast("str", self.kernel_id)),
+            "channels",
+        )
+        ssl_options: dict[str, typing.Any] = {
+            "ca_certs": GatewayClient.instance().ca_certs,
+            "certfile": GatewayClient.instance().client_cert,
+            "keyfile": GatewayClient.instance().client_key,
+        }
+
+        if not GatewayClient.instance().validate_cert:
+            ssl_options.update(cert_reqs=ssl.CERT_NONE, check_hostname=False)
+
+        headers = GatewayClient.instance().load_connection_args().get("headers") or {}
+
+        self._channels_stopped = False
+        self.channel_socket = websocket.create_connection(
+            ws_url,
+            timeout=GatewayClient.instance().KERNEL_LAUNCH_TIMEOUT,
+            enable_multithread=True,
+            sslopt=ssl_options,
+            header=headers,
+        )
+        try:
+            self.channel_socket.settimeout(None)
+
+            await ensure_async(
+                super(GatewayKernelClient, self).start_channels(
+                    shell=shell, iopub=iopub, stdin=stdin, hb=hb, control=control
+                )
+            )
+
+            self.response_router = Thread(target=self._route_responses)
+            self.response_router.start()
+        except BaseException:
+            self.channel_socket.close()
+            self.channel_socket = None
+            raise
+
+    def stop_channels(self):
+        """
+        Stop the channels, tolerating a partially-started state.
+
+        Upstream asserts ``channel_socket``/``response_router`` are set, so a failure during
+        ``start_channels`` would surface as ``AssertionError`` from cleanup instead of the
+        real error.
+        """
+        if self._channels_stopped:
+            return
+
+        self._channels_stopped = True
+        if self.channel_socket is None:
+            return
+
+        super(GatewayKernelClient, self).stop_channels()
+        self.channel_socket.close()
+
+        if self.response_router is not None:
+            self.response_router.join()
+
+
+class PapermillGatewayKernelManager(GatewayKernelManager):
+    """Gateway kernel manager that can attach to an existing kernel without shutting it down."""
+
+    client_class = DottedObjectName(
+        "airflow.providers.papermill.hooks.gateway_kernel.PapermillGatewayKernelClient"
+    )
+    client_factory = Type(klass=PapermillGatewayKernelClient)
+
+    async def shutdown_kernel(self, now=False, restart=False):
+        if not self.owns_kernel:
+            return
+
+        await super().shutdown_kernel(now=now, restart=restart)
+        self.kernel = None
+
+
+def configure_gateway_client(
+    *,
+    url: str,
+    token: str | None = None,
+    auth_scheme: str = "token",
+    auth_header_key: str = "Authorization",
+    verify_ssl: bool = True,
+    ca_certs: str | None = None,
+    client_cert: str | None = None,
+    client_key: str | None = None,
+    request_timeout: float | None = None,
+    connect_timeout: float | None = None,
+    headers: dict | None = None,
+    kernels_endpoint: str = "/api/kernels",
+) -> GatewayClient:
+    """Configure the process-wide ``GatewayClient`` from the connection."""
+    GatewayClient.clear_instance()
+    GatewayClient.KERNEL_LAUNCH_TIMEOUT = _DEFAULT_KERNEL_LAUNCH_TIMEOUT
+    gateway_client = GatewayClient.instance()
+    gateway_client.url = url
+
+    if url.startswith("https://"):
+        gateway_client.ws_url = f"wss://{url[len('https://') :]}"
+    elif url.startswith("http://"):
+        gateway_client.ws_url = f"ws://{url[len('http://') :]}"
+
+    gateway_client.kernels_endpoint = kernels_endpoint
+    if token:
+        gateway_client.auth_token = token or ""
+
+    gateway_client.auth_scheme = auth_scheme
+    gateway_client.auth_header_key = auth_header_key
+    gateway_client.validate_cert = verify_ssl
+    gateway_client.ca_certs = ca_certs or None
+    gateway_client.client_cert = client_cert or None
+    gateway_client.client_key = client_key or None
+
+    if request_timeout is not None:
+        gateway_client.request_timeout = float(request_timeout)
+
+    if connect_timeout is not None:
+        gateway_client.connect_timeout = float(connect_timeout)
+
+    if headers:
+        gateway_client.headers = json.dumps(headers or {})
+
+    gateway_client.init_connection_args()
+    if ca_certs:
+        gateway_client._connection_args["ca_certs"] = ca_certs
+    return gateway_client
+
+
+_GATEWAY_ARGS = frozenset(inspect.signature(configure_gateway_client).parameters) | {"kernel_id"}
+
+
+class GatewayKernelEngine(NBClientEngine):
+    """Papermill engine that runs the notebook on a kernel behind a Jupyter server or gateway."""
+
+    @classmethod
+    def execute_managed_notebook(
+        cls,
+        nb_man,
+        kernel_name,
+        log_output=False,
+        stdout_file=None,
+        stderr_file=None,
+        start_timeout=60,
+        execution_timeout=None,
+        **kwargs,
+    ):
+        gateway_kwargs = {
+            key[len("gateway_") :]: kwargs.pop(key) for key in list(kwargs) if key.startswith("gateway_")
+        }
+        if unknown := gateway_kwargs.keys() - _GATEWAY_ARGS:
+            raise TypeError(f"Unexpected gateway arguments: {sorted(unknown)}")
+
+        kernel_id = gateway_kwargs.pop("kernel_id", None)
+        configure_gateway_client(**gateway_kwargs)
+
+        owns_kernel = kernel_id is None
+        km = PapermillGatewayKernelManager(owns_kernel=owns_kernel)
+        resolved_kernel_name = (
+            kernel_name or nb_man.nb.metadata.get("kernelspec", {}).get("name") or "python3"
+        )
+
+        safe_kwargs = remove_args(["timeout", "startup_timeout"], **kwargs)
+
+        final_kwargs = merge_kwargs(
+            safe_kwargs,
+            timeout=execution_timeout if execution_timeout else kwargs.get("timeout"),
+            startup_timeout=start_timeout,
+            log_output=log_output,
+            stdout_file=stdout_file,
+            stderr_file=stderr_file,
+        )
+
+        client = None
+        try:
+            run_sync(km.start_kernel)(kernel_id=kernel_id, kernel_name=resolved_kernel_name)
+
+            if not km.has_kernel:
+                raise ValueError(
+                    f"Kernel {kernel_id!r} was not found on the gateway at "
+                    f"{GatewayClient.instance().url}; remove the 'kernel_id' connection extra "
+                    "to start a new kernel instead."
+                )
+
+            client = PapermillNotebookClient(nb_man, km=km, **final_kwargs)
+            return client.execute(cleanup_kc=km.owns_kernel)
+        finally:
+            if client is not None and client.kc is not None:
+                client.kc.stop_channels()
+
+            if owns_kernel and km.has_kernel:
+                run_sync(km.shutdown_kernel)(now=True)

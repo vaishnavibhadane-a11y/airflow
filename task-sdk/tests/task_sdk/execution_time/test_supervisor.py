@@ -31,7 +31,7 @@ import threading
 import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from operator import attrgetter
 from random import randint
 from textwrap import dedent
@@ -348,6 +348,63 @@ class TestWatchedSubprocess:
             "airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded",
             lambda: [EnvironmentVariablesBackend(), fresh_execution_backend()],
         )
+
+    @pytest.mark.parametrize(
+            ("sigchld", "expected_rc"),
+            [
+                pytest.param(signal.SIG_DFL, 1, id="normal-exit"),
+                pytest.param(signal.SIG_IGN, -1, id="exit-status-already-reaped"),
+            ],
+    )
+    def test_wait_returns_when_task_process_exit_status_is_lost(
+        self, client_with_ti_start, sigchld, expected_rc
+    ):
+        """
+        If the task process is reaped by someone else (here: SIGCHLD=SIG_IGN makes the kernel do it),
+        psutil's wait() returns None. The supervisor must still notice the exit instead of hanging.
+        """
+        class SupervisorHung(Exception):
+            pass
+
+        def on_alarm(signum, frame):
+            raise SupervisorHung()
+
+        def subprocess_main():
+            CommsDecoder()._get_response()
+            # Exit without reporting a terminal state, like a crash or OOM skill
+            os._exit(1)
+
+        old_sigchld = signal.signal(signal.SIGCHLD, sigchld)
+        old_sigalrm = signal.signal(signal.SIGALRM, on_alarm)
+        try:
+            proc = ActivitySubprocess.start(
+                dag_rel_path=os.devnull,
+                bundle_info=FAKE_BUNDLE,
+                what=TaskInstance(
+                    id=uuid7(),
+                    task_id="b",
+                    dag_id="c",
+                    run_id="d",
+                    try_number=1,
+                    dag_version_id=uuid7(),
+                    queue="default",
+                ),
+                client=client_with_ti_start,
+                target=subprocess_main,
+            )
+            signal.alarm(30)
+
+            try:
+                rc = proc.wait()
+            except SupervisorHung:
+                pytest.fail("Supervisor still waiting 30s after the task process exited")
+            finally:
+                signal.alarm(0)
+        finally:
+            signal.signal(signal.SIGALRM, old_sigalrm)
+            signal.signal(signal.SIGCHLD, old_sigchld)
+        
+        assert rc == expected_rc
 
     def test_reading_from_pipes(self, captured_logs, time_machine, client_with_ti_start):
         def subprocess_main():
@@ -4685,3 +4742,55 @@ class TestLengthPrefixedFrameReader:
                 break
 
         assert received == [_RequestFrame(id=42, body={"key": "foo"})]
+
+    def test_supervisor_execution_timeout_kills_task(self, mocker):
+        mock_ti = MagicMock()
+        mock_ti.execution_timeout = timedelta(seconds=2)
+
+        supervisor = object.__new__(ActivitySubprocess)
+        supervisor.ti = mock_ti
+        supervisor._timeout_deadline = time.monotonic() - 1
+
+        mock_kill = mocker.patch.object(ActivitySubprocess, "kill")
+
+        supervisor._handle_execution_timeout_if_needed()
+
+        mock_kill.assert_called_once_with(signal.SIGTERM, force=True)
+        assert supervisor._timeout_deadline is None
+
+
+class TestConfigureLogging:
+    """Tests for _configure_logging with structured and plaintext task logs."""
+
+    @pytest.mark.parametrize(
+        ("structured_task_logs", "expected_binary", "expected_logger_type"),
+        [
+            (True, True, structlog.BytesLogger),
+            (False, False, structlog.WriteLogger),
+        ],
+    )
+    def test_configure_logging_structured_toggle(
+        self, tmp_path, mocker, structured_task_logs, expected_binary, expected_logger_type
+    ):
+        from airflow.sdk.execution_time.supervisor import _configure_logging
+
+        mock_client = mocker.Mock()
+        mocker.patch("airflow.sdk.execution_time.supervisor._remote_logging_conn")
+        mocker.patch(
+            "airflow.sdk.execution_time.supervisor.conf.getboolean",
+            return_value=structured_task_logs,
+        )
+
+        log_path = str(tmp_path / f"task_{structured_task_logs}.log")
+        logger, fd = _configure_logging(log_path, mock_client)
+
+        try:
+            if expected_binary:
+                assert "b" in fd.mode
+            else:
+                assert "b" not in fd.mode
+
+            raw_logger = getattr(logger, "_logger")
+            assert isinstance(raw_logger, expected_logger_type)
+        finally:
+            fd.close()

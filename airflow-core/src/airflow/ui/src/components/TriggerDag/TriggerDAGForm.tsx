@@ -22,7 +22,7 @@ import { useEffect, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { FiPlay } from "react-icons/fi";
-
+import { useDagServiceGetDagDetails } from "openapi/queries";
 import { useDagParams } from "src/queries/useDagParams";
 import { useParamStore } from "src/queries/useParamStore";
 import { useTogglePause } from "src/queries/useTogglePause";
@@ -75,8 +75,9 @@ const TriggerDAGForm = ({
   const [unpause, setUnpause] = useState(true);
   const [hasAppliedPrefill, setHasAppliedPrefill] = useState(false);
   const { mutate: togglePause } = useTogglePause({ dagId });
+  const { data: dagDetails } = useDagServiceGetDagDetails({ dagId },undefined,{ enabled: open && isPartitioned },);
 
-  const { control, handleSubmit, reset, watch } = useForm<DagRunTriggerParams>({
+  const { control, handleSubmit, reset, resetField, getFieldState,formState: { dirtyFields },watch } = useForm<DagRunTriggerParams>({
     defaultValues: {
       conf,
       dagRunId: "",
@@ -105,8 +106,8 @@ const TriggerDAGForm = ({
         dataIntervalStart: "",
         logicalDate: isPartitioned ? "" : dayjs().format(DEFAULT_DATETIME_FORMAT),
         note: "",
-        partitionKey: undefined,
-      });
+        partitionKey:dagDetails?.dag_id === dagId? (dagDetails.suggested_partition_key ?? undefined): undefined,
+      },{ keepDirtyValues: true },);
       // Also update the param store to keep it in sync. Seed the initial params (for stable
       // section ordering) only once they are available, but always push the conf so a run's
       // configuration propagates even for Dags with no declared params or before params load.
@@ -137,9 +138,41 @@ const TriggerDAGForm = ({
   // Automatically reset form when conf is fetched (only if no prefillConfig)
   useEffect(() => {
     if (conf && open && (!prefillConfig || hasAppliedPrefill)) {
-      reset((prevValues) => ({ ...prevValues, conf }));
+      reset(
+        (prevValues) => ({ ...prevValues, conf }),
+        { keepDirtyValues: true },
+      );
     }
   }, [conf, hasAppliedPrefill, prefillConfig, open, reset]);
+
+  // Prefill the partition key without overwriting user edits.
+  useEffect(() => {
+    if (!open) {
+      resetField("partitionKey", {
+        defaultValue: undefined,
+      });
+      return;
+    }
+    if (!isPartitioned || dagDetails?.dag_id !== dagId) {
+      return;}
+    if (getFieldState("partitionKey").isDirty) {
+      return;}
+    const suggestedKey = dagDetails.suggested_partition_key;
+    if (suggestedKey !== undefined) {
+      resetField("partitionKey", {
+        defaultValue: suggestedKey ?? undefined,
+      });
+    }
+  }, [
+    open,
+    isPartitioned,
+    dagId,
+    dagDetails?.dag_id,
+    dagDetails?.suggested_partition_key,
+    dirtyFields.partitionKey,
+    getFieldState,
+    resetField,
+  ]);
 
   const resetDateError = () => setErrors((prev) => ({ ...prev, date: undefined }));
 

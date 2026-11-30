@@ -253,10 +253,12 @@ def _subprocess_main():
 
     main()
 
+
 def _callback_subprocess_main():
     from airflow.sdk.execution_time.callback_runner import _main
 
     _main()
+
 
 def _reset_signals():
     # Uninstall the rich etc. exception handler
@@ -596,7 +598,7 @@ class PsutilTracker(ProcessTracker):
     def send_signal(self, s: signal.Signals) -> None:
         self._impl.send_signal(s)
 
-    def wait(self, timeout: float | None) -> int:
+    def wait(self, timeout: float | None = None) -> int:
         return self._impl.wait(timeout)
 
 
@@ -660,6 +662,7 @@ class WatchedSubprocess:
 
     start_time: float = attrs.field(factory=time.monotonic)
     """The start time of the child process."""
+    _stopped: bool = attrs.field(default=False, init=False)
 
     @classmethod
     def start(
@@ -1209,12 +1212,27 @@ class WatchedSubprocess:
             return self._exit_code
 
         try:
-            self._exit_code = self._process.wait(timeout=0)
+            exit_code = self._process.wait(timeout=0)
         except self._process.TimeoutExpired:
             if raise_on_timeout:
                 raise
         else:
             self._process_exit_monotonic = time.monotonic()
+
+            if exit_code is None:
+                # psutil returns None (instead of raising) when the process is gone but its exit
+                # status was already collected by someone else e.g. SIGCHLD set to SIG_IGN, or
+                # another waitpid() in this process. The process has exited; without this we would
+                # wait for it forever. Use -1 like kill() does when the process is already gone.
+                self._exit_code = -1
+                self.process_log.warning(
+                    "Task process exited but its exit status could not be collected; "
+                    "it was probably reaped by another process",
+                    pid=self.pid,
+                )
+                return self._exit_code
+            
+            self._exit_code = exit_code
 
             if expect_signal is not None and self._exit_code == -expect_signal:
                 # Bypass logging, the caller expected us to exit with this
@@ -1380,6 +1398,7 @@ def _remote_logging_conn(client: Client):
 class ActivitySubprocess(WatchedSubprocess):
     client: Client
     """The HTTP client to use for communication with the API server."""
+    _wait_completed: bool = attrs.field(default=False, init=False)
 
     _terminal_state: str | None = attrs.field(default=None, init=False)
     _final_state: str | None = attrs.field(default=None, init=False)
@@ -1410,6 +1429,7 @@ class ActivitySubprocess(WatchedSubprocess):
     _task_end_time_monotonic: float | None = attrs.field(default=None, init=False)
     _rendered_map_index: str | None = attrs.field(default=None, init=False)
 
+    _timeout_deadline: float | None = attrs.field(default=None, init=False)
     decoder: ClassVar[TypeAdapter[ToSupervisor]] = TypeAdapter(ToSupervisor)
 
     ti: RuntimeTI | None = None
@@ -1450,6 +1470,23 @@ class ActivitySubprocess(WatchedSubprocess):
         )
         return proc
 
+    def _handle_execution_timeout_if_needed(self) -> None:
+        """Check if execution timeout has passed and terminate the child process group."""
+        if self._timeout_deadline and time.monotonic() > self._timeout_deadline:
+            log.error(
+                "Task execution timed out after %s. Forcibly terminating process.",
+                getattr(self.ti, "execution_timeout", "unknown"),
+            )
+            self.kill(signal.SIGTERM, force=True)
+            self._timeout_deadline = None
+
+    def _execution_timeout_due_in(self) -> float:
+        """Return seconds remaining until execution timeout."""
+        if self._timeout_deadline is None:
+            return float("inf")
+
+        return max(0.0, self._timeout_deadline - time.monotonic())
+
     def _on_child_started(
         self,
         *,
@@ -1467,6 +1504,12 @@ class ActivitySubprocess(WatchedSubprocess):
             ti_context = self.client.task_instances.start(ti.id, self.pid, datetime.now(tz=timezone.utc))
             self._should_retry = ti_context.should_retry
             self._last_successful_heartbeat = time.monotonic()
+
+            if getattr(self.ti, "execution_timeout", None):
+                self._timeout_deadline = time.monotonic() + self.ti.execution_timeout.total_seconds()
+            else:
+                self._timeout_deadline = None
+
         except Exception:
             # On any error kill that subprocess!
             self.kill(signal.SIGKILL)
@@ -1497,8 +1540,40 @@ class ActivitySubprocess(WatchedSubprocess):
             log.debug("Couldn't send startup message to Subprocess - it died very early", pid=self.pid)
 
     def wait(self) -> int:
-        if self._exit_code is not None:
+        if self._wait_completed and self._exit_code is not None:
             return self._exit_code
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+
+        def _forward_signal(signum, frame):
+            log.info(
+                "Received signal, forwarding to task subprocess",
+                signal=signal.Signals(signum).name,
+                pid=self.pid,
+            )
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, signum)
+
+        signal.signal(signal.SIGTERM, _forward_signal)
+        signal.signal(signal.SIGINT, _forward_signal)
+
+        try:
+            self._monitor_subprocess()
+        finally:
+            self.selector.close()
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+
+        self._exit_code = self._exit_code if self._exit_code is not None else 1
+
+        try:
+            self.update_task_state_if_needed()
+        finally:
+            self._wait_completed = True
+            self._upload_logs()
+
+        return self._exit_code
 
         # Forward termination signals to the task subprocess so the operator's
         # on_kill() hook runs on graceful shutdown (e.g. K8s pod SIGTERM).
@@ -1649,6 +1724,7 @@ class ActivitySubprocess(WatchedSubprocess):
         - Sends heartbeats to ensure the process is alive and checks if the subprocess has exited.
         """
         while self._exit_code is None or self._open_sockets:
+            self._handle_execution_timeout_if_needed()
             last_heartbeat_ago = time.monotonic() - self._last_successful_heartbeat
             # Monitor the task to see if it's done. Wait in a syscall (`select`) for as long as possible
             # so we notice the subprocess finishing as quick as we can.
@@ -1658,6 +1734,7 @@ class ActivitySubprocess(WatchedSubprocess):
                     # Ensure we heartbeat _at most_ 75% through the task instance heartbeat timeout time
                     HEARTBEAT_TIMEOUT - last_heartbeat_ago * 0.75,
                     MIN_HEARTBEAT_INTERVAL,
+                    self._execution_timeout_due_in(),
                 ),
             )
             # Block until events are ready or the timeout is reached
@@ -1683,8 +1760,6 @@ class ActivitySubprocess(WatchedSubprocess):
                 # We don't need to heartbeat if the process has shutdown, as we are just finishing of reading the
                 # logs
                 self._send_heartbeat_if_needed()
-
-                self._handle_process_overtime_if_needed()
 
     def _handle_process_overtime_if_needed(self):
         """Handle termination of auxiliary processes if the task exceeds the configured overtime."""
@@ -2086,15 +2161,22 @@ class InProcessTestSupervisor(ActivitySubprocess):
     stdin: socket = attrs.field(init=False)
 
     class _Client(Client):
-        def request(self, *args, **kwargs):
-            # Bypass the tenacity retries!
-            return super().request.__wrapped__(self, *args, **kwargs)  # type: ignore[attr-defined]
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Prevent long retry backoffs during tests.
+            self._api_retries = 1
 
+    def request(self, *args, **kwargs):
+        req = super().request
+        if hasattr(req, "__wrapped__"):
+            return req.__wrapped__(self, *args, **kwargs)
+        return req(*args, **kwargs)
+    
     def _check_subprocess_exit(
         self, raise_on_timeout: bool = False, expect_signal: None | int = None
     ) -> int | None:
-        # InProcessSupervisor has no subprocess, so we don't need to poll anything. This is called from
-        # _handle_socket_comms, so we need to override it
+        # InProcessSupervisor has no subprocess, so we don't need to poll anything.
+        # This is called from _handle_socket_comms.
         return None
 
     def _handle_socket_comms(self):
@@ -2536,7 +2618,7 @@ def _configure_logging(log_path: str, client: Client) -> tuple[FilteringBoundLog
 
     log_file = init_log_file(log_path)
 
-    json_logs = True
+    json_logs = conf.getboolean("logging", "structured_task_logs", fallback=True)
     if json_logs:
         log_file_descriptor = log_file.open("ab")
         underlying_logger: WrappedLogger = structlog.BytesLogger(cast("BinaryIO", log_file_descriptor))
@@ -2545,7 +2627,7 @@ def _configure_logging(log_path: str, client: Client) -> tuple[FilteringBoundLog
         underlying_logger = structlog.WriteLogger(cast("TextIO", log_file_descriptor))
 
     with _remote_logging_conn(client):
-        processors = logging_processors(json_output=json_logs)
+        processors = logging_processors(json_output=json_logs, colors=False)
     logger = structlog.wrap_logger(underlying_logger, processors=processors, logger_name="task").bind()
 
     return logger, log_file_descriptor
@@ -2696,6 +2778,7 @@ def supervise(**kwargs) -> int:
         stacklevel=2,
     )
     return supervise_task(**kwargs)
+
 
 @attrs.define(kw_only=True)
 class CallbackSubprocess(WatchedSubprocess):

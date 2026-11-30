@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Hashable
@@ -80,7 +81,13 @@ class BaseWorkloadSchema(BaseModel):
     def generate_token(sub_id: str, generator: JWTGenerator | None = None) -> str:
         if not generator:
             return ""
-        valid_for = conf.getfloat("scheduler", "task_queued_timeout")
+        configured_ttl = conf.get("execution_api", "workload_token_expiration_time", fallback=None)
+        if configured_ttl is None:
+            valid_for = conf.getfloat("scheduler", "task_queued_timeout")
+        else:
+            valid_for = conf.getfloat("execution_api", "workload_token_expiration_time")
+            if valid_for <= 0 or not math.isfinite(valid_for):
+                raise ValueError("[execution_api] workload_token_expiration_time must be greater than 0")
         return generator.generate(
             extras={"sub": sub_id, "scope": "workload"},
             valid_for=valid_for,

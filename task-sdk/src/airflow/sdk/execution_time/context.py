@@ -27,8 +27,6 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 from uuid import UUID
-from airflow.sdk.execution_time.comms import SetAssetStateStoreByName, SetAssetStateStoreByUri
-from airflow.sdk.execution_time.comms import GetAssetStateStoreByName, GetAssetStateStoreByUri
 
 import attrs
 import structlog
@@ -53,6 +51,12 @@ from airflow.sdk.exceptions import (
     AirflowRuntimeError,
     AirflowSecretsBackendAccessDenied,
     ErrorType,
+)
+from airflow.sdk.execution_time.comms import (
+    GetAssetStateStoreByName,
+    GetAssetStateStoreByUri,
+    SetAssetStateStoreByName,
+    SetAssetStateStoreByUri,
 )
 from airflow.sdk.log import amask_secret, mask_secret
 
@@ -185,20 +189,29 @@ _preset_connections: ContextVar[dict[str, Connection] | None] = ContextVar(
     "_preset_connections", default=None
 )
 
+_CURRENT_TEAM_NAME: ContextVar[str | None] = ContextVar("_CURRENT_TEAM_NAME", default=None)
+
+
+def set_current_team_name(team_name: str | None) -> None:
+    """Set the current team name for secrets backend lookups."""
+    _CURRENT_TEAM_NAME.set(team_name)
+
 
 def _get_connection(conn_id: str) -> Connection:
+    team_name = _CURRENT_TEAM_NAME.get()
     preset = _preset_connections.get()
     if preset is not None and conn_id in preset:
         conn = preset[conn_id]
         _mask_connection_secrets(conn)
         return conn
 
+    from airflow.sdk._shared.secrets_backend.base import call_secrets_backend_method
     from airflow.sdk.execution_time.cache import SecretCache
     from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
 
     # Check cache first (optional; only on dag processor)
     try:
-        uri = SecretCache.get_connection_uri(conn_id)
+        uri = SecretCache.get_connection_uri(conn_id, team_name=team_name)
         from airflow.sdk.definitions.connection import Connection
 
         conn = Connection.from_uri(uri, conn_id=conn_id)
@@ -212,9 +225,11 @@ def _get_connection(conn_id: str) -> Connection:
     backends = ensure_secrets_backend_loaded()
     for secrets_backend in backends:
         try:
-            conn = secrets_backend.get_connection(conn_id=conn_id)  # type: ignore[assignment]
+            conn = call_secrets_backend_method(
+                secrets_backend.get_connection, team_name=team_name, conn_id=conn_id
+            )
             if conn:
-                SecretCache.save_connection_uri(conn_id, conn.get_uri())
+                SecretCache.save_connection_uri(conn_id, conn.get_uri(), team_name=team_name)
                 _mask_connection_secrets(conn)
                 return conn
         except AirflowSecretsBackendAccessDenied:
@@ -234,6 +249,7 @@ def _get_connection(conn_id: str) -> Connection:
 
 
 async def _async_get_connection(conn_id: str) -> Connection:
+    team_name = _CURRENT_TEAM_NAME.get()
     preset = _preset_connections.get()
     if preset is not None and conn_id in preset:
         conn = preset[conn_id]
@@ -246,7 +262,7 @@ async def _async_get_connection(conn_id: str) -> Connection:
 
     # Check cache first
     try:
-        uri = SecretCache.get_connection_uri(conn_id)
+        uri = SecretCache.get_connection_uri(conn_id, team_name=team_name)
         from airflow.sdk.definitions.connection import Connection
 
         conn = Connection.from_uri(uri, conn_id=conn_id)
@@ -255,6 +271,7 @@ async def _async_get_connection(conn_id: str) -> Connection:
     except SecretCache.NotPresentException:
         pass  # continue to backends
 
+    from airflow.sdk._shared.secrets_backend.base import call_secrets_backend_method
     from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
 
     # Try secrets backends
@@ -265,10 +282,14 @@ async def _async_get_connection(conn_id: str) -> Connection:
             # getattr avoids triggering AsyncMock coroutine creation under Python 3.13
             async_method = getattr(secrets_backend, "aget_connection", None)
             if async_method is not None:
-                maybe_awaitable = async_method(conn_id)
+                maybe_awaitable = call_secrets_backend_method(
+                    async_method, team_name=team_name, conn_id=conn_id
+                )
                 conn = await maybe_awaitable if inspect.isawaitable(maybe_awaitable) else maybe_awaitable
             else:
-                conn = await sync_to_async(secrets_backend.get_connection)(conn_id)  # type: ignore[assignment]
+                conn = await sync_to_async(call_secrets_backend_method)(
+                    secrets_backend.get_connection, team_name=team_name, conn_id=conn_id
+                )
 
             if conn:
                 # Use aget_uri if the returned connection object supports it (the SDK's own
@@ -280,7 +301,7 @@ async def _async_get_connection(conn_id: str) -> Connection:
                     uri = await aget_uri()
                 else:
                     uri = await sync_to_async(conn.get_uri)()
-                SecretCache.save_connection_uri(conn_id, uri)
+                SecretCache.save_connection_uri(conn_id, uri, team_name=team_name)
                 await _amask_connection_secrets(conn)
                 return conn
         except AirflowSecretsBackendAccessDenied:
@@ -318,12 +339,14 @@ def _mask_and_deserialize_variable(raw: str, key: str, deserialize_json: bool) -
 
 
 def _get_variable(key: str, deserialize_json: bool) -> Any:
+    team_name = _CURRENT_TEAM_NAME.get()
+    from airflow.sdk._shared.secrets_backend.base import call_secrets_backend_method
     from airflow.sdk.execution_time.cache import SecretCache
     from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
 
     # Check cache first
     try:
-        var_val = SecretCache.get_variable(key)
+        var_val = SecretCache.get_variable(key, team_name=team_name)
         if var_val is not None:
             return _mask_and_deserialize_variable(var_val, key, deserialize_json)
     except SecretCache.NotPresentException:
@@ -334,10 +357,10 @@ def _get_variable(key: str, deserialize_json: bool) -> Any:
     # Iterate over backends if not in cache (or expired)
     for secrets_backend in backends:
         try:
-            var_val = secrets_backend.get_variable(key=key)
+            var_val = call_secrets_backend_method(secrets_backend.get_variable, team_name=team_name, key=key)
             if var_val is not None:
                 # Save raw value before deserialization to maintain cache consistency
-                SecretCache.save_variable(key, var_val)
+                SecretCache.save_variable(key, var_val, team_name=team_name)
                 return _mask_and_deserialize_variable(var_val, key, deserialize_json)
         except AirflowSecretsBackendAccessDenied:
             # Authoritative deny — must NOT fall through to a less-restrictive backend.
@@ -387,6 +410,7 @@ def _get_variable_keys(prefix: str | None = None) -> list[str]:
 
 
 def _set_variable(key: str, value: Any, description: str | None = None, serialize_json: bool = False) -> None:
+    team_name = _CURRENT_TEAM_NAME.get()
     # TODO: This should probably be moved to a separate module like `airflow.sdk.execution_time.comms`
     #   or `airflow.sdk.execution_time.variable`
     #   A reason to not move it to `airflow.sdk.execution_time.comms` is that it
@@ -394,6 +418,7 @@ def _set_variable(key: str, value: Any, description: str | None = None, serializ
     #   keep Task SDK as a separate package than execution time mods.
     import json
 
+    from airflow.sdk._shared.secrets_backend.base import call_secrets_backend_method
     from airflow.sdk.execution_time.cache import SecretCache
     from airflow.sdk.execution_time.comms import PutVariable
     from airflow.sdk.execution_time.secrets.execution_api import ExecutionAPISecretsBackend
@@ -405,7 +430,7 @@ def _set_variable(key: str, value: Any, description: str | None = None, serializ
         if isinstance(secrets_backend, ExecutionAPISecretsBackend):
             continue
         try:
-            var_val = secrets_backend.get_variable(key=key)
+            var_val = call_secrets_backend_method(secrets_backend.get_variable, team_name=team_name, key=key)
             if var_val is not None:
                 _backend_name = type(secrets_backend).__name__
                 log.warning(

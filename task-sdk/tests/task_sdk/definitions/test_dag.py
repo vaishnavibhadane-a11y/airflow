@@ -688,6 +688,23 @@ def test_continuous_schedule_interval_limits_max_active_runs_error():
         DAG(dag_id="continuous", schedule="@continuous", max_active_runs=2)
 
 
+def test_validate_rejects_unknown_depends_on_previous_task_ids():
+    with DAG("unknown_ids", schedule=None) as dag:
+        BaseOperator(task_id="report", depends_on_previous_task_ids=["load", "missing"])
+        BaseOperator(task_id="load")
+
+    with pytest.raises(ValueError, match=r"Task 'report' lists depends_on_previous_task_ids \['missing']"):
+        dag.validate()
+
+
+def test_validate_accepts_known_depends_on_previous_task_ids():
+    with DAG("known_ids", schedule=None) as dag:
+        BaseOperator(task_id="report", depends_on_previous_task_ids=["load"])
+        BaseOperator(task_id="load")
+
+    dag.validate()
+
+
 class TestDagDecorator:
     DEFAULT_ARGS = {
         "owner": "test",

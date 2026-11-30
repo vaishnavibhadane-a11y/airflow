@@ -65,7 +65,9 @@ Extra (optional)
           "location": "europe-west1",
           "instance": "testinstance",
           "use_proxy": true,
-          "sql_proxy_use_tcp": false
+          "sql_proxy_use_tcp": false,
+          "sql_proxy_major_version": 2,
+          "sql_proxy_version": "v2.26.3"
        }
 
     When specifying the connection as URI (in :envvar:`AIRFLOW_CONN_{CONN_ID}` variable), you should specify

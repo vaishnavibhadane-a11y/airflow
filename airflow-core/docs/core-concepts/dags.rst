@@ -422,6 +422,26 @@ You can also say a task can only run if the *previous* run of the task in the pr
 
 Note that if you are running the Dag at the very start of its life---specifically, its first ever *automated* run---then the Task will still run, as there is no previous run to depend on.
 
+.. _concepts:depends-on-previous-task-ids:
+
+Depends On Previous Task Ids
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``depends_on_past`` makes a task wait for its own previous run. If a task should instead wait for *other* tasks from the previous Dag run, list their ids in the ``depends_on_previous_task_ids`` argument:
+
+.. code-block:: python
+
+    load = EmptyOperator(task_id="load")
+    report = EmptyOperator(task_id="report", depends_on_previous_task_ids=["load"])
+
+Here ``report`` in a Dag run waits until ``load`` in the previous Dag run has succeeded or been skipped.
+
+A few rules apply:
+
+* A listed task counts as satisfied when it is in the ``success`` or ``skipped`` state in the previous Dag run.
+* A listed task that has no task instance in the previous Dag run does not block. Neither does a missing previous Dag run, for example on the very first run.
+* Every id must be a task in the same Dag. Airflow checks this when it parses the Dag file, and a wrong id shows up as a Dag import error.
+* The argument can be combined with ``depends_on_past`` and ``wait_for_downstream``. All of the checks must pass before the task runs.
 
 .. _concepts:trigger-rules:
 

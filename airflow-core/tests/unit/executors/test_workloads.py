@@ -25,6 +25,7 @@ import jwt
 import pytest
 
 from airflow.api_fastapi.auth.tokens import JWTGenerator
+from airflow.exceptions import AirflowConfigException
 from airflow.executors import workloads
 from airflow.executors.workloads import TaskInstance, TaskInstanceDTO, base as workloads_base
 from airflow.executors.workloads.base import BaseWorkloadSchema, BundleInfo
@@ -33,6 +34,8 @@ from airflow.executors.workloads.task import ExecuteTask
 from airflow.executors.workloads.types import state_class_for_key
 from airflow.models.callback import CallbackKey
 from airflow.sdk.api.datamodels._generated import TaskInstance as GeneratedTaskInstance
+
+from tests_common.test_utils.config import conf_vars
 
 
 def test_task_instance_alias_keeps_backwards_compat():
@@ -88,6 +91,43 @@ def test_generate_token_produces_workload_scope(monkeypatch):
 def test_generate_token_without_generator():
     """generate_token should return empty string when no generator is provided."""
     assert BaseWorkloadSchema.generate_token("ti-123", None) == ""
+
+
+@conf_vars(
+    {
+        ("execution_api", "workload_token_expiration_time"): "6000",
+        ("scheduler", "task_queued_timeout"): "36000",
+        ("execution_api", "jwt_expiration_time"): "1234",
+    }
+)
+def test_generate_token_prefers_workload_token_expiration_time():
+    """generate_token should use [execution_api] workload_token_expiration_time when it is set"""
+    generator = JWTGenerator(secret_key="test-secret", audience="test", valid_for=60)
+    token = BaseWorkloadSchema.generate_token("ti-123", generator)
+
+    claims = jwt.decode(token, "test-secret", algorithms=["HS512"], audience="test")
+    assert claims["exp"] - claims["iat"] == 6000
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_exception"),
+    [
+        ("0", ValueError),
+        ("-5", ValueError),
+        ("nan", ValueError),
+        ("inf", ValueError),
+        ("abc", AirflowConfigException),
+    ],
+)
+def test_generate_token_rejects_invalid_workload_token_expiration_time(value, expected_exception):
+    """generate_token should reject a non-positive, non-finite or non-numeric setting by name"""
+    generator = JWTGenerator(secret_key="test-secret", audience="test", valid_for=60)
+
+    with (
+        conf_vars({("execution_api", "workload_token_expiration_time"): value}),
+        pytest.raises(expected_exception, match="workload_token_expiration_time"),
+    ):
+        BaseWorkloadSchema.generate_token("ti-123", generator)
 
 
 def test_callback_key_is_frozen_and_hashable():

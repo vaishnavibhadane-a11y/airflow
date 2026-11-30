@@ -35,6 +35,7 @@ from airflow.providers.keycloak.auth_manager.cli.commands import (
     create_resources_command,
     create_scopes_command,
     create_team_command,
+    GLOBAL_SCOPED_RESOURCE_NAMES,
 )
 from airflow.providers.keycloak.auth_manager.resources import KeycloakResource
 
@@ -266,6 +267,7 @@ class TestCommands:
 
         # Verify scope-based permissions are created with correct payloads
         scope_calls = [
+            # After
             call(
                 client_id="test-id",
                 payload={
@@ -273,7 +275,8 @@ class TestCommands:
                     "type": "scope",
                     "logic": "POSITIVE",
                     "decisionStrategy": "UNANIMOUS",
-                    "scopes": ["1", "2", "3"],  # GET, MENU, LIST
+                    "scopes": ["1", "2", "3"],
+                    "resources": ["r1", "r2", "r3"],
                 },
             ),
             call(
@@ -405,16 +408,16 @@ class TestCommands:
             },
         )
         client.create_client_authz_scope_permission.assert_any_call(
-            client_id="test-id",
-            payload={
-                "name": "ReadOnly-team-a",
-                "type": "scope",
-                "logic": "POSITIVE",
-                "decisionStrategy": "UNANIMOUS",
-                "scopes": ["1", "3"],
-                "resources": ["r1"],
-            },
-        )
+                client_id="test-id",
+                payload={
+                    "name": "ReadOnly-team-a",
+                    "type": "scope",
+                    "logic": "POSITIVE",
+                    "decisionStrategy": "UNANIMOUS",
+                    "scopes": ["1", "3"],
+                    "resources": ["r1", "r2", "r3", "r4"],
+                },
+            )
         client.create_client_authz_resource_based_permission.assert_any_call(
             client_id="test-id",
             payload={
@@ -423,6 +426,17 @@ class TestCommands:
                 "logic": "POSITIVE",
                 "decisionStrategy": "UNANIMOUS",
                 "resources": ["r1"],
+            },
+            skip_exists=True,
+        )
+        client.create_client_authz_resource_based_permission.assert_any_call(
+            client_id="test-id",
+            payload={
+                "name": "Op-team-a",
+                "type": "scope",
+                "logic": "POSITIVE",
+                "decisionStrategy": "UNANIMOUS",
+                "resources": ["r1", "r2", "r3", "r4"],  # Dag, Connection, Pool, Variable
             },
             skip_exists=True,
         )
@@ -446,6 +460,9 @@ class TestCommands:
             {"id": "test-id", "clientId": "test_client_id"},
         ]
 
+        expected_resources = list(TEAM_SCOPED_RESOURCE_NAMES) + list(GLOBAL_SCOPED_RESOURCE_NAMES)
+
+
         params = [
             "keycloak-auth-manager",
             "create-permissions",
@@ -468,28 +485,21 @@ class TestCommands:
                 permission_name="ReadOnly",
                 policy_name=f"Allow-{role_name}",
                 scope_names=["GET", "MENU", "LIST"],
-                resource_names=[],
+                resource_names=expected_resources,
                 decision_strategy="AFFIRMATIVE",
                 _dry_run=False,
             )
-        mock_attach_scope_policy.assert_any_call(
-            client,
-            "test-id",
-            permission_name="Admin",
-            policy_name="Allow-Admin",
-            scope_names=_get_extended_resource_methods() + ["LIST"],
-            resource_names=[],
-            _dry_run=False,
-        )
-        mock_attach_scope_policy.assert_any_call(
-            client,
-            "test-id",
-            permission_name="Admin",
-            policy_name="Allow-SuperAdmin",
-            scope_names=_get_extended_resource_methods() + ["LIST"],
-            resource_names=[],
-            _dry_run=False,
-        )
+        for role_name in ("Admin", SUPER_ADMIN_ROLE_NAME):
+            mock_attach_scope_policy.assert_any_call(
+                client,
+                "test-id",
+                permission_name="Admin",
+                policy_name=f"Allow-{role_name}",
+                scope_names=_get_extended_resource_methods() + ["LIST"],
+                resource_names=expected_resources,
+                decision_strategy="AFFIRMATIVE",
+                _dry_run=False,
+            )
         mock_attach_resource_policy.assert_any_call(
             client,
             "test-id",

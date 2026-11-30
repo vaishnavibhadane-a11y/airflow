@@ -1225,6 +1225,20 @@ class TestStringifiedDAGs:
                 relativedelta(weekday=FR(2)),
                 {"__type": "relativedelta", "__var": {"weekday": [4, 2]}},
             ),
+            (
+                relativedelta(weekday=FR, hour=0, minute=0, second=0),
+                {
+                    "__type": "relativedelta",
+                    "__var": {"weekday": [4], "hour": 0, "minute": 0, "second": 0},
+                },
+            ),
+            (
+                relativedelta(days=1, hour=0, microsecond=0),
+                {
+                    "__type": "relativedelta",
+                    "__var": {"days": 1, "hour": 0, "microsecond": 0},
+                },
+            ),
         ],
     )
     def test_roundtrip_relativedelta(self, val, expected):
@@ -1622,6 +1636,7 @@ class TestStringifiedDAGs:
             "_task_display_name": None,
             "allow_nested_operators": True,
             "depends_on_past": False,
+            "depends_on_previous_task_ids": [],
             "do_xcom_push": True,
             "doc": None,
             "doc_json": None,

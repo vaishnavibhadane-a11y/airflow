@@ -59,7 +59,7 @@ export enum FilterTypes {
 }
 
 export const useFilterConfigs = () => {
-  const { t: translate } = useTranslation(["browse", "common", "components", "admin", "hitl"]);
+  const { t: translate } = useTranslation(["assets","browse", "common", "components", "admin", "hitl"]);
 
   const filterConfigMap = {
     [SearchParamsKeys.ASSET_EVENT_DATE_RANGE]: {
@@ -68,6 +68,16 @@ export const useFilterConfigs = () => {
       label: translate("components:backfill.dateRange"),
       startKey: SearchParamsKeys.START_DATE,
       type: FilterTypes.DATERANGE,
+    },
+    [SearchParamsKeys.ASSET_EVENT_TYPE]:{
+      icon: <FiDatabase />,
+      label: translate("assets:filters.eventType.label"),
+      options: [
+        { label: translate("assets:filters.eventType.scheduler"), value: "scheduler" },
+        { label: translate("assets:filters.eventType.manual"), value: "manual" },
+        { label: translate("assets:filters.eventType.assetWatcher"), value: "asset_watcher" },
+      ],
+      type: FilterTypes.SELECT,
     },
     [SearchParamsKeys.BODY_SEARCH]: {
       hotkeyDisabled: true,

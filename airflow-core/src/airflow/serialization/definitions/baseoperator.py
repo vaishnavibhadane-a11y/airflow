@@ -32,6 +32,7 @@ from airflow.ti_deps.deps.mapped_task_upstream_dep import MappedTaskUpstreamDep
 from airflow.ti_deps.deps.not_in_retry_period_dep import NotInRetryPeriodDep
 from airflow.ti_deps.deps.not_previously_skipped_dep import NotPreviouslySkippedDep
 from airflow.ti_deps.deps.prev_dagrun_dep import PrevDagrunDep
+from airflow.ti_deps.deps.prev_dagrun_task_ids_dep import PrevDagrunTaskIdsDep
 from airflow.ti_deps.deps.trigger_rule_dep import TriggerRuleDep
 
 if TYPE_CHECKING:
@@ -51,6 +52,7 @@ DEFAULT_OPERATOR_DEPS: frozenset[BaseTIDep] = frozenset(
     (
         NotInRetryPeriodDep(),
         PrevDagrunDep(),
+        PrevDagrunTaskIdsDep(),
         TriggerRuleDep(),
         NotPreviouslySkippedDep(),
         MappedTaskUpstreamDep(),
@@ -75,6 +77,7 @@ class SerializedBaseOperator(DAGNode):
     allow_nested_operators: bool = True
     dag: SerializedDAG | None = None
     depends_on_past: bool = False
+    depends_on_previous_task_ids: list[str] = []
     do_xcom_push: bool = True
     doc: str | None = None
     doc_md: str | None = None
@@ -179,6 +182,7 @@ class SerializedBaseOperator(DAGNode):
                 "allow_nested_operators",
                 "depends_on_past",
                 "do_xcom_push",
+                "depends_on_previous_task_ids",
                 "doc",
                 "doc_json",
                 "doc_md",

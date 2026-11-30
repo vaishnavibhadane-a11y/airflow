@@ -57,7 +57,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.ext.mutable import MutableDict
-from sqlalchemy.orm import Mapped, declared_attr, joinedload, mapped_column, relationship, synonym, validates
+from sqlalchemy.orm import (
+    Mapped,
+    declared_attr,
+    joinedload,
+    mapped_column,
+    relationship,
+    selectinload,
+    synonym,
+    validates,
+)
 from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql.expression import false, select
 from sqlalchemy.sql.functions import coalesce
@@ -671,7 +680,6 @@ class DagRun(Base, LoggingMixin):
             .join(DagModel, DagModel.dag_id == cls.dag_id)
             .join(BackfillDagRun, BackfillDagRun.dag_run_id == DagRun.id, isouter=True)
             .where(
-                DagModel.is_paused == false(),
                 DagModel.is_stale == false(),
             )
             .order_by(
@@ -876,7 +884,7 @@ class DagRun(Base, LoggingMixin):
         """Return the task instances for this dag run."""
         tis = (
             select(TI)
-            .options(joinedload(TI.dag_run))
+            .options(joinedload(TI.dag_run), selectinload(TI.dag_model))
             .where(
                 TI.dag_id == dag_id,
                 TI.run_id == run_id,
@@ -1177,6 +1185,9 @@ class DagRun(Base, LoggingMixin):
                     bool(self.tis)
                     and all(not getattr(t.task, "depends_on_past", False) for t in self.tis if t.task)
                     and all(
+                        not getattr(t.task, "depends_on_previous_task_ids", None) for t in self.tis if t.task
+                    )
+                    and all(
                         getattr(t.task, "max_active_tis_per_dag", None) is None for t in self.tis if t.task
                     )
                     and all(
@@ -1269,12 +1280,13 @@ class DagRun(Base, LoggingMixin):
                 )
 
             if dag.deadline:
-                raw_deadlines = dag.deadline if isinstance(dag.deadline, (list, tuple, set)) else [dag.deadline]
-                alert_ids = [alert_id for alert_id in raw_deadlines if isinstance(alert_id, int)]
+                raw_deadlines = (
+                    dag.deadline if isinstance(dag.deadline, (list, tuple, set)) else [dag.deadline]
+                )
+                alert_ids = [alert_id for alert_id in raw_deadlines if isinstance(alert_id, (str, UUID))]
                 if alert_ids:
                     deadline_alerts = [
-                        DeadlineAlertModel.get_by_id(alert_id, session=session)
-                        for alert_id in alert_ids
+                        DeadlineAlertModel.get_by_id(alert_id, session=session) for alert_id in alert_ids
                     ]
                     if any(
                         deadline_alert

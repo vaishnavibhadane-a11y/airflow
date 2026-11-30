@@ -1164,6 +1164,14 @@ logging:
       type: string
       example: ~
       default: "warn"
+    structured_task_logs:
+      description: |
+        Whether task execution logs written by the supervisor to local disk and remote storage
+        should be formatted as structured NDJSON (True) or compact plaintext (False).
+      version_added: 3.3.0
+      type: boolean
+      example: ~
+      default: "True"
 metrics:
   description: |
     `StatsD <https://github.com/statsd/statsd>`__ integration settings.
@@ -2298,6 +2306,17 @@ execution_api:
       type: integer
       example: ~
       default: "600"
+    workload_token_expiration_time:
+      description: |
+        The lifetime in seconds of the workload token, which has to cover how long a task can wait in the executor
+        queue before a worker starts it.
+        If unset it uses [scheduler] task_queued_timeout for backward compatibility.
+        This does not affect execution-token lifetime or the scheduler's queued-task recovery timeout.
+        It must be greater than zero.
+      version_added: 3.3.2
+      type: float
+      example: ~
+      default: ~
     otel_trace_propagation:
       version_added: 3.3.0
       description: |
@@ -2800,10 +2819,9 @@ scheduler:
     task_queued_timeout:
       description: |
         Amount of time a task can be in the queued state before being retried or set to failed.
-
-        This value also sets the lifetime of the workload JWT token that is sent with the task
-        to an executor queue, so a task waiting in the queue can still authenticate to the
-        Execution API until its queue-starvation deadline.
+        If [execution_api] workload_token_expiration_time is unset, this value is also
+        used as the lifetime of the workload JWT sent with the task to an executor queue. Set
+        workload_token_expiration_time to configure the workload token lifetime independently.
       version_added: 2.6.0
       type: float
       example: ~

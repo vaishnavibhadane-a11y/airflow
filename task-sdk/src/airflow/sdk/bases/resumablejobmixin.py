@@ -27,6 +27,8 @@ from airflow.sdk._shared.observability.metrics import stats
 from airflow.sdk.bases.operator import BaseOperatorMeta
 
 if TYPE_CHECKING:
+    from pydantic import JsonValue
+
     from airflow.sdk.definitions.context import Context
     from airflow.sdk.types import Logger
 
@@ -114,10 +116,19 @@ class ResumableJobMixin(ABC):
     # The mixin is not a BaseOperator subclass, but _apply_defaults is only ever called on concrete
     # operators that are BaseOperator subclasses. That is a runtime MRO guarantee not visible in the static
     # type signature here and hence we need the type ignore.
+
     @BaseOperatorMeta._apply_defaults  # type: ignore[type-var]
-    def __init__(self, *, durable: bool = True, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        durable: bool = True,
+        cancel_on_failure: bool = True,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.durable = durable
+        self.cancel_on_failure = cancel_on_failure
+        self._external_id: JsonValue | None = None
 
     def get_reconnect_decision(self, context: Context) -> ReconnectDecision:
         """
@@ -213,32 +224,26 @@ class ResumableJobMixin(ABC):
         Delegates reconnect decision evaluation to `get_reconnect_decision()`.
 
         On initial run: submits the job, persists the external ID to task_state_store, then polls.
-
-        Behaviour on retry:
-        - On retry with active job: skips submission, reconnects to the running job.
-        - On retry with succeeded job: skips submission and polling, returns result immediately.
-        - On retry with failed job: falls through and resubmits fresh.
-
-        Known limitation: there is a small window between ``submit_job`` returning and
-        ``task_state_store.set`` completing. If the worker dies in that gap, the next retry still
-        holds the previous (terminal) ID and will resubmit a fresh job rather than reconnecting.
-        Closing this window would require atomic "submit + persist", which is not possible across
-        an external system boundary.
         """
         if not self.durable:
             external_id = self.submit_job(context)
+            self._external_id = external_id
             self.poll_until_complete(external_id, context)
             return self.get_job_result(external_id, context)
 
         decision = self.get_reconnect_decision(context)
 
         if decision.status == ReconnectDecisionStatus.RECONNECT and decision.external_id is not None:
+            self._external_id = decision.external_id
             self.poll_until_complete(decision.external_id, context)
             return self.get_job_result(decision.external_id, context)
+
         if decision.status == ReconnectDecisionStatus.ALREADY_SUCCEEDED and decision.external_id is not None:
+            self._external_id = decision.external_id
             return self.get_job_result(decision.external_id, context)
 
         external_id = self.submit_job(context)
+        self._external_id = external_id
         task_state_store = context.get("task_state_store")
 
         if task_state_store is not None and external_id is not None:
@@ -251,6 +256,39 @@ class ResumableJobMixin(ABC):
 
         self.poll_until_complete(external_id, context)
         return self.get_job_result(external_id, context)
+
+    def on_task_failed(self, context: Context) -> None:
+        """Terminal failure hook called when task reaches terminal failure state (no retries left)."""
+        if not self.cancel_on_failure:
+            self.log.info("cancel_on_failure is False; skipping external job cancellation.")
+            return
+
+        external_id = None
+        task_state_store = context.get("task_state_store") if context else None
+        if task_state_store is not None:
+            external_id = task_state_store.get(self.external_id_key)
+
+        if external_id is None:
+            external_id = getattr(self, "_external_id", None)
+
+        if external_id is not None:
+            self.log.info(
+                "Task reached terminal failure state. Canceling external job...",
+                external_id_key=self.external_id_key,
+                external_id=external_id,
+            )
+            try:
+                self.cancel_job(external_id, context)
+            except Exception:
+                self.log.exception("Failed to cancel external job %s", external_id)
+
+    def cancel_job(self, external_id: JsonValue, context: Context) -> None:
+        """Cancel the external job. Override in individual provider operators."""
+        self.log.warning(
+            "cancel_job is not implemented for %s. Remote job %s was not cancelled.",
+            type(self).__name__,
+            external_id,
+        )
 
     @abstractmethod
     def submit_job(self, context: Context) -> Any:

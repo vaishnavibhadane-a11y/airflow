@@ -340,6 +340,7 @@ class AssetManager(LoggingMixin):
             "partition_key": partition_key,
         }
         if task_instance:
+            
             event_kwargs.update(
                 source_task_id=task_instance.task_id,
                 source_dag_id=task_instance.dag_id,

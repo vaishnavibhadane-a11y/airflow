@@ -144,6 +144,36 @@ def log_pod_event(
         involved_object: V1ObjectReference = event.involved_object
         pod_manager.log.info("The Pod has an Event: %s from %s", event.message, involved_object.field_path)
 
+# method added 
+def _base_container_may_have_run(pod: V1Pod, base_container_name: str) -> bool:
+    '''Checks if the pod or its main container has reached a state indicating that the workload has started executing 
+        (e.g., Running, Succeeded, or Terminated).'''
+
+
+    status = getattr(pod, "status", None)
+    
+    # Check if the pod's broad phase- RUNNING, SUCCEEDED, or FAILED.
+    if getattr(status, "phase", None) in (PodPhase.RUNNING, PodPhase.SUCCEEDED, PodPhase.FAILED):
+        return True  
+        
+    # check the individual containers inside the pod.
+    container_statuses = getattr(status, "container_statuses", None)
+    
+    #pod hasn't started
+    if not isinstance(container_statuses, list):
+        return False
+        
+    for container_status in container_statuses:
+        if getattr(container_status, "name", None) != base_container_name:
+            continue
+            
+        state = getattr(container_status, "state", None)
+
+        if getattr(state, "running", None) is not None or getattr(state, "terminated", None) is not None:
+            return True  
+  
+    return False
+
 
 async def await_pod_start(
     pod_manager: PodManager | AsyncPodManager,
@@ -151,6 +181,7 @@ async def await_pod_start(
     schedule_timeout: int = 120,
     startup_timeout: int = 120,
     check_interval: float = 1,
+    base_container_name: str = "base"   # adding new param
 ):
     """
     Monitor the startup phase of a Kubernetes pod, waiting for it to leave the ``Pending`` state.
@@ -168,11 +199,18 @@ async def await_pod_start(
     pod_was_scheduled = False
     start_check_time = time.time()
     is_async = isinstance(pod_manager, AsyncPodManager)
+
+    setattr(pod_manager, "_startup_observed_started", False)
+
     while True:
         if is_async:
             remote_pod = await pod_manager.read_pod(pod)
         else:
             remote_pod = pod_manager.read_pod(pod)
+
+        if _base_container_may_have_run(remote_pod, base_container_name):
+            setattr(pod_manager, "_startup_observed_started", True)
+
         pod_status = remote_pod.status
 
         if pod_status.phase == PodPhase.FAILED and pod_status.container_statuses is None:
@@ -428,15 +466,28 @@ class PodManager(LoggingMixin):
         return resp
 
     @generic_api_retry
-    def delete_pod(self, pod: V1Pod) -> None:
-        """Delete POD."""
+    def delete_pod(
+        self,
+        pod: V1Pod,
+        options: client.V1DeleteOptions | None = None,
+    ) -> None:
+        """
+        Delete POD.
+
+        :param pod: The pod object to delete.
+        :param options: Optional V1DeleteOptions (e.g. preconditions for UID matching).
+        """
+        body = options if options is not None else client.V1DeleteOptions()
         try:
             self._client.delete_namespaced_pod(
-                pod.metadata.name, pod.metadata.namespace, body=client.V1DeleteOptions()
+                name=pod.metadata.name,
+                namespace=pod.metadata.namespace,
+                body=body,
             )
         except ApiException as e:
-            # If the pod is already deleted
-            if str(e.status) != "404":
+            # 404: This means Pod is already deleted
+            # 409: It means , Precondition failed (e.g. UID mismatch / replacement pod)
+            if str(e.status) not in ("404", "409"):
                 raise
 
     @generic_api_retry
@@ -977,7 +1028,7 @@ class PodManager(LoggingMixin):
                 )
             time.sleep(1)
 
-    def extract_xcom(self, pod: V1Pod) -> str:
+    def extract_xcom(self, pod: V1Pod, ignore_kill_failure: bool = True) -> str:
         """Retrieve XCom value and kill xcom sidecar container."""
         # make sure that xcom sidecar container is still running
         if not self.container_is_running(pod, PodDefaults.SIDECAR_CONTAINER_NAME):
@@ -989,7 +1040,17 @@ class PodManager(LoggingMixin):
             result = self.extract_xcom_json(pod)
             return result
         finally:
-            self.extract_xcom_kill(pod)
+            try:
+                self.extract_xcom_kill(pod)
+            except (PodCommandException, ApiException) as e:
+                if not ignore_kill_failure:
+                    raise
+                self.log.warning(
+                    "Failed to kill xcom sidecar container in pod %s, leaving it running: %s",
+                    pod.metadata.name,
+                    e,
+                )
+            
 
     @generic_api_retry
     def extract_xcom_json(self, pod: V1Pod) -> str:
@@ -1269,3 +1330,4 @@ class AsyncPodManager(LoggingMixin):
                     level = _parse_log_level(message_to_log)
                     self.log.log(level, "[%s] %s", container_name, message_to_log)
         return now  # Return the current time as the last log time to ensure logs from the current second are read in the next fetch.
+    

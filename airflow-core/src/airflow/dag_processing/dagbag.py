@@ -172,6 +172,16 @@ class DagBag(LoggingMixin):
     that one system can run multiple, independent settings sets.
 
     :param dag_folder: the folder to scan to find DAGs
+    :param include_examples: whether to include the examples that ship
+        with airflow or not.
+
+        .. deprecated:: 3.3.0
+            Passing this explicitly is deprecated. Example DAGs are now loaded via the
+            DAG bundle system (see ``[core] LOAD_EXAMPLES``) rather than by this class
+            scanning ``airflow.example_dags`` directly. This parameter is kept only for
+            backwards compatibility with callers that construct ``DagBag`` directly
+            (e.g. custom scripts, DAG validation tests) and will be removed in a future
+            release.
     :param safe_mode: when ``False``, scans all python modules for dags.
         When ``True`` uses heuristics (files containing ``DAG`` and ``airflow`` strings)
         to filter python modules to scan for dags.
@@ -180,6 +190,9 @@ class DagBag(LoggingMixin):
         are not loaded to not run User code in Scheduler.
     :param collect_dags: when True, collects dags during class initialization.
     :param known_pools: If not none, then generate warnings if a Task attempts to use an unknown pool.
+    :param validate_executors: Check that the executor of every task is configured, and reject the Dag
+        otherwise. Set to False where the Dag is only loaded to run a task, e.g. in a worker, which
+        usually does not have every executor configured; the Dag processor has already checked them.
     """
 
     def __init__(
@@ -191,10 +204,26 @@ class DagBag(LoggingMixin):
         known_pools: set[str] | None = None,
         bundle_path: Path | None = None,
         bundle_name: str | None = None,
+        validate_executors: bool = True,   # added flag 
+        *,
+        include_examples: bool | ArgNotSet = NOTSET,
     ):
         super().__init__()
         self.bundle_path = bundle_path
         self.bundle_name = bundle_name
+        self.validate_executors = validate_executors   #added
+        
+        if is_arg_set(include_examples):
+            warnings.warn(
+                "Passing `include_examples` to DagBag is deprecated and will be removed in a "
+                "future release. Example DAGs are now loaded via the DAG bundle system; see the "
+                "`[core] LOAD_EXAMPLES` configuration option.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self._include_examples = bool(include_examples)
+        else:
+            self._include_examples = False
 
         dag_folder = dag_folder or settings.DAGS_FOLDER
         self.dag_folder = dag_folder
@@ -215,6 +244,7 @@ class DagBag(LoggingMixin):
         if collect_dags:
             self.collect_dags(
                 dag_folder=dag_folder,
+                include_examples=NOTSET,
                 safe_mode=(
                     safe_mode if is_arg_set(safe_mode) else conf.getboolean("core", "DAG_DISCOVERY_SAFE_MODE")
                 ),
@@ -332,14 +362,16 @@ class DagBag(LoggingMixin):
                     lineno=w.line_number or 0,
                 )
 
-        bagged_dags = []
+        bagged_dags = [] 
         for dag in result.dags:
             try:
                 if dag.fileloc is None:
                     dag.fileloc = filepath
                 # Validate before adding to bag (matches original _process_modules behavior)
                 dag.validate()
-                _validate_executor_fields(dag, self.bundle_name)
+                # added this check based on flag (by default its value is true)
+                if self.validate_executors:
+                    _validate_executor_fields(dag, self.bundle_name)
                 self.bag_dag(dag=dag)
                 bagged_dags.append(dag)
             except AirflowClusterPolicySkipDag:
@@ -444,6 +476,7 @@ class DagBag(LoggingMixin):
         dag_folder: str | Path | None = None,
         only_if_updated: bool = True,
         safe_mode: bool = conf.getboolean("core", "DAG_DISCOVERY_SAFE_MODE"),
+        include_examples: bool | ArgNotSet = NOTSET,
     ):
         """
         Look for python modules in a given path, import them, and add them to the dagbag collection.
@@ -457,6 +490,17 @@ class DagBag(LoggingMixin):
         un-anchored regexes or gitignore-like glob expressions, depending on
         the ``DAG_IGNORE_FILE_SYNTAX`` configuration parameter.
         """
+        if is_arg_set(include_examples):
+            warnings.warn(
+                "Passing `include_examples` to collect_dags is deprecated and will be removed in a "
+                "future release. Example DAGs are now loaded via the DAG bundle system; see the "
+                "`[core] LOAD_EXAMPLES` configuration option.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            should_include_examples = bool(include_examples)
+        else:
+            should_include_examples = self._include_examples
         self.log.info("Filling up the DagBag from %s", dag_folder)
         dag_folder = dag_folder or self.dag_folder
         # Used to store stats around DagBag processing
@@ -467,6 +511,12 @@ class DagBag(LoggingMixin):
 
         registry = get_importer_registry()
         files_to_parse = registry.list_dag_files(dag_folder, safe_mode=safe_mode)
+
+        if should_include_examples:
+            from airflow import example_dags
+
+            example_dag_folder = next(iter(example_dags.__path__))
+            files_to_parse.extend(registry.list_dag_files(example_dag_folder, safe_mode=safe_mode))
 
         for filepath in files_to_parse:
             try:
@@ -531,15 +581,23 @@ class BundleDagBag(DagBag):
     Same parameters as DagBag, but bundle_path is required and examples are not loaded.
     """
 
-    def __init__(self, *args, bundle_path: Path | None = None, **kwargs):
+    def __init__(self, *args, bundle_path: Path | None = None, include_examples: bool | ArgNotSet = NOTSET, **kwargs):
         if not bundle_path:
             raise ValueError("bundle_path is required for BundleDagBag")
 
         if str(bundle_path) not in sys.path:
             sys.path.append(str(bundle_path))
-
+        # Warn if user explicitly set include_examples=True, since bundles never contain examples
+        # (example DAGs are loaded via their own dedicated bundle, see DagBundlesManager).
+        if include_examples is True:
+            warnings.warn(
+                "include_examples=True is ignored for BundleDagBag. "
+                "Bundles do not contain example DAGs, so include_examples is always False.",
+                UserWarning,
+                stacklevel=2,
+                )
         kwargs["bundle_path"] = bundle_path
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, include_examples=NOTSET, **kwargs)
 
 
 @provide_session
