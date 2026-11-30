@@ -20,7 +20,8 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response, status
+from cadwyn import VersionedAPIRouter
+from fastapi import Body, Depends, HTTPException, Path, Query, Request, Response, status
 from pydantic import JsonValue, field_validator
 from sqlalchemy import delete
 from sqlalchemy.sql.selectable import Select
@@ -33,6 +34,7 @@ from airflow.api_fastapi.execution_api.datamodels.xcom import (
     XComSequenceSliceResponse,
 )
 from airflow.api_fastapi.execution_api.security import CurrentTIToken
+from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskmap import TaskMap
 from airflow.models.xcom import XComModel
 from airflow.utils.db import get_query_count
@@ -104,13 +106,12 @@ def has_xcom_access(
     )
 
 
-router = APIRouter(
+router = VersionedAPIRouter(
     responses={
         status.HTTP_401_UNAUTHORIZED: {"description": "Unauthorized"},
         status.HTTP_403_FORBIDDEN: {"description": "Task does not have access to the XCom"},
         status.HTTP_404_NOT_FOUND: {"description": "XCom not found"},
     },
-    dependencies=[Depends(has_xcom_access)],
 )
 
 log = logging.getLogger(__name__)
@@ -136,6 +137,7 @@ async def xcom_query(
 @router.get(
     "/{dag_id}/{run_id}/{task_id}/{key:path}/item/{offset}",
     description="Get a single XCom value from a mapped task by sequence index",
+    dependencies=[Depends(has_xcom_access)],
 )
 def get_mapped_xcom_by_index(
     dag_id: str,
@@ -188,6 +190,7 @@ class GetXComSliceFilterParams(BaseModel):
 @router.get(
     "/{dag_id}/{run_id}/{task_id}/{key:path}/slice",
     description="Get XCom values from a mapped task by sequence slice",
+    dependencies=[Depends(has_xcom_access)],
 )
 def get_mapped_xcom_by_slice(
     dag_id: str,
@@ -281,6 +284,7 @@ def get_mapped_xcom_by_slice(
         },
     },
     description="Returns the count of mapped XCom values found in the `Content-Range` response header",
+    dependencies=[Depends(has_xcom_access)],
 )
 def head_xcom(
     response: Response,
@@ -312,6 +316,7 @@ class GetXcomFilterParams(BaseModel):
 @router.get(
     "/{dag_id}/{run_id}/{task_id}/{key:path}",
     description="Get a single XCom Value",
+    dependencies=[Depends(has_xcom_access)],
 )
 def get_xcom(
     dag_id: str,
@@ -363,18 +368,56 @@ def get_xcom(
     return XComResponse(key=key, value=(result[0] if isinstance(result, tuple) else result).value)
 
 
-# TODO: once we have JWT tokens, then remove dag_id/run_id/task_id from the URL and just use the info in
-# the token
+@router.only_exists_in_older_versions
 @router.post(
     "/{dag_id}/{run_id}/{task_id}/{key:path}",
     status_code=status.HTTP_201_CREATED,
 )
-def set_xcom(
+def set_xcom_compat(
     dag_id: str,
     run_id: str,
     task_id: str,
     key: Annotated[str, Path(min_length=1)],
     session: SessionDep,
+    token=CurrentTIToken,
+    value: Annotated[
+        JsonValue,
+        Body(
+            description="A JSON-formatted string representing the value to set for the XCom.",
+            openapi_examples={
+                "simple_value": {
+                    "summary": "Simple value",
+                    "value": '"value1"',
+                },
+                "dict_value": {
+                    "summary": "Dictionary value",
+                    "value": '{"key2": "value2"}',
+                },
+                "list_value": {
+                    "summary": "List value",
+                    "value": '["value1"]',
+                },
+            },
+        ),
+    ] = None,
+    map_index: Annotated[int, Query()] = -1,
+    dag_result: Annotated[bool, Query(description="Whether this XCom is a dag result")] = False,
+    mapped_length: Annotated[
+        int | None, Query(description="Number of mapped tasks this value expands into")
+    ] = None,
+):
+    """Compatibility endpoint for older Task SDK clients."""
+    return set_xcom(key, session, token, value, map_index, dag_result, mapped_length)
+
+
+@router.post(
+    "/{key:path}",
+    status_code=status.HTTP_201_CREATED,
+)
+def set_xcom(
+    key: Annotated[str, Path(min_length=1)],
+    session: SessionDep,
+    token=CurrentTIToken,
     value: Annotated[
         JsonValue,
         Body(
@@ -414,6 +457,20 @@ def set_xcom(
                 "message": "XCom key must be a non-empty string.",
             },
         )
+
+    task_instance = session.get(TaskInstance, token.id)
+    if task_instance is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "reason": "not_found",
+                "message": f"TaskInstance with id '{token.id}' not found",
+            },
+        )
+
+    dag_id = task_instance.dag_id
+    run_id = task_instance.run_id
+    task_id = task_instance.task_id
 
     if mapped_length is not None:
         task_map = TaskMap(
@@ -470,6 +527,7 @@ def set_xcom(
     "/{dag_id}/{run_id}/{task_id}/{key:path}",
     responses={status.HTTP_404_NOT_FOUND: {"description": "XCom not found"}},
     description="Delete a single XCom Value",
+    dependencies=[Depends(has_xcom_access)],
 )
 def delete_xcom(
     session: SessionDep,

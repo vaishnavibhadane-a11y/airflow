@@ -27,6 +27,8 @@ from airflow.sdk._shared.observability.metrics import stats
 from airflow.sdk.bases.operator import BaseOperatorMeta
 
 if TYPE_CHECKING:
+    from pydantic import JsonValue
+
     from airflow.sdk.definitions.context import Context
     from airflow.sdk.types import Logger
 
@@ -222,105 +224,27 @@ class ResumableJobMixin(ABC):
         Delegates reconnect decision evaluation to `get_reconnect_decision()`.
 
         On initial run: submits the job, persists the external ID to task_state_store, then polls.
-
-        Behaviour on retry:
-        - On retry with active job: skips submission, reconnects to the running job.
-        - On retry with succeeded job: skips submission and polling, returns result immediately.
-        - On retry with failed job: falls through and resubmits fresh.
-
-        Known limitation: there is a small window between ``submit_job`` returning and
-        ``task_state_store.set`` completing. If the worker dies in that gap, the next retry still
-        holds the previous (terminal) ID and will resubmit a fresh job rather than reconnecting.
-        Closing this window would require atomic "submit + persist", which is not possible across
-        an external system boundary.
         """
         if not self.durable:
             external_id = self.submit_job(context)
-            self._external_id = external_id  # <--- 1. ADDED HERE
+            self._external_id = external_id
             self.poll_until_complete(external_id, context)
             return self.get_job_result(external_id, context)
 
         decision = self.get_reconnect_decision(context)
 
         if decision.status == ReconnectDecisionStatus.RECONNECT and decision.external_id is not None:
+            self._external_id = decision.external_id
             self.poll_until_complete(decision.external_id, context)
             return self.get_job_result(decision.external_id, context)
+
         if decision.status == ReconnectDecisionStatus.ALREADY_SUCCEEDED and decision.external_id is not None:
+            self._external_id = decision.external_id
             return self.get_job_result(decision.external_id, context)
 
-<<<<<<< HEAD
-        with tracer.start_as_current_span("resumable_job.resume_decision") as span:
-            span.set_attribute("operator", type(self).__name__)
-            span.set_attribute("resumable.external_id_key", self.external_id_key)
-
-            task_state_store = context.get("task_state_store")
-
-            if task_state_store is None:
-                span.set_attribute("resumable.decision", "no_task_state_store")
-                self.log.warning(
-                    "task_state_store not available in context, crash recovery is disabled for this run"
-                )
-            else:
-                external_id = task_state_store.get(self.external_id_key)
-                if external_id:
-                    stats.incr("resumable_job.reconnect_attempt", tags=stats_tags)
-
-                    status = self.get_job_status(external_id, context)
-
-                    span.set_attribute("resumable.external_id", str(external_id))
-                    span.set_attribute("resumable.prior_status", status)
-
-                    if self.is_job_active(status):
-                        # Job is still running, skip submission and reconnect to it.
-                        span.set_attribute("resumable.decision", "reconnect")
-                        stats.incr("resumable_job.reconnect_success", tags=stats_tags)
-                        self.log.info(
-                            "Reconnecting to existing job",
-                            external_id_key=self.external_id_key,
-                            external_id=external_id,
-                            status=status,
-                        )
-                        reconnect_to = external_id
-                    elif self.is_job_succeeded(status):
-                        # Job already finished successfully, skip polling and return result directly.
-                        span.set_attribute("resumable.decision", "already_succeeded")
-                        stats.incr("resumable_job.already_succeeded", tags=stats_tags)
-                        self.log.info(
-                            "Job already completed successfully, skipping resubmission",
-                            external_id_key=self.external_id_key,
-                            external_id=external_id,
-                        )
-                        already_succeeded_id = external_id
-                    else:
-                        # Job is in a terminal failed state, fall through and submit a new job.
-                        span.set_attribute("resumable.decision", "terminal_resubmit")
-                        stats.incr("resumable_job.terminal_resubmit", tags=stats_tags)
-                        self.log.warning(
-                            "Prior job in terminal state, resubmitting fresh",
-                            external_id_key=self.external_id_key,
-                            external_id=external_id,
-                            status=status,
-                        )
-                else:
-                    span.set_attribute("resumable.decision", "fresh_submit")
-                    stats.incr("resumable_job.fresh_submit", tags=stats_tags)
-                    self.log.debug(
-                        "No stored external ID found; submitting fresh job",
-                        external_id_key=self.external_id_key,
-                    )
-
-        if reconnect_to is not None:
-            self._external_id = reconnect_to 
-            return self.poll_until_complete(reconnect_to, context)
-        if already_succeeded_id is not None:
-            self._external_id = already_succeeded_id 
-            return self.get_job_result(already_succeeded_id, context)
         external_id = self.submit_job(context)
-        self._external_id = external_id 
-=======
-        external_id = self.submit_job(context)
+        self._external_id = external_id
         task_state_store = context.get("task_state_store")
->>>>>>> origin/main
 
         if task_state_store is not None and external_id is not None:
             task_state_store.set(self.external_id_key, external_id)
@@ -355,13 +279,8 @@ class ResumableJobMixin(ABC):
             )
             try:
                 self.cancel_job(external_id, context)
-            except Exception as e:
-                self.log.error(
-                    "Failed to cancel external job %s: %s",
-                    external_id,
-                    e,
-                    exc_info=True,
-                )
+            except Exception:
+                self.log.exception("Failed to cancel external job %s", external_id)
 
     def cancel_job(self, external_id: JsonValue, context: Context) -> None:
         """Cancel the external job. Override in individual provider operators."""
