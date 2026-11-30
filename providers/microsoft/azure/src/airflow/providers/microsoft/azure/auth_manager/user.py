@@ -21,8 +21,8 @@ from pydantic import BaseModel, Field
 from airflow.api_fastapi.auth.managers.models.base_user import BaseUser
 
 
-class AzureAuthManagerUser(BaseModel,BaseUser):
-    '''User model for users managed by the Azure (Entra ID) auth manager.'''
+class AzureAuthManagerUser(BaseModel, BaseUser):
+    """User model for users managed by the Azure (Entra ID) auth manager."""
 
     user_id: str
     name: str
@@ -37,7 +37,7 @@ class AzureAuthManagerUser(BaseModel,BaseUser):
     def get_name(self) -> str:
         return self.name
 
-    def get_roles(self) -> str:
+    def get_roles(self) -> list[str]:
         return self.roles
 
     def get_groups(self) -> list[str]:

@@ -20,7 +20,12 @@ from enum import Enum
 
 
 class AzureResource(Enum):
-    """Enum of Azure resources."""
+    """
+    Enum of Azure resources.
+
+    ``TEAM`` is the resource type for team-scoped authorization: a user only reaches
+    the resources of teams mapped to their groups through ``group_team_mapping``.
+    """
 
     ASSET = "Asset"
     ASSET_ALIAS = "AssetAlias"

@@ -958,7 +958,7 @@ def get_provider_info():
                         "description": "JSON object mapping an Entra ID app role or group id to an Airflow role. Roles in the\n``roles`` claim are checked first, ``groups`` is the fallback.\n",
                         "type": "string",
                         "version_added": "13.6.0",
-                        "example": '{"<group-object-id}":"Admin"}',
+                        "example": '{"<group-object-id>":"Admin"}',
                         "default": "{{}}",
                     },
                     "role_permission_mapping": {

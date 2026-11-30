@@ -994,7 +994,7 @@ config:
           ``roles`` claim are checked first, ``groups`` is the fallback.
         type: string
         version_added: 13.6.0
-        example: '{"<group-object-id}":"Admin"}'
+        example: '{"<group-object-id>":"Admin"}'
         default: "{{}}"
       role_permission_mapping:
         description: |
