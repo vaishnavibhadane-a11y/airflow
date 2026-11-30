@@ -3172,6 +3172,33 @@ dag_processor:
       type: string
       example: "/tmp/some-place"
       default: ~
+    enable_lang_sdk_importers:
+      description: |
+        Load Dags defined natively in a language SDK, without a Python stub file:
+        Go executable bundles (identified by the AFBNDL01 footer) and Java JARs
+        containing META-INF/airflow-dags.json. Tasks are created as stub tasks and
+        routed to the SDK runtime by queue.
+      version_added: 3.5.0
+      type: boolean
+      example: ~
+      default: False
+    executable_dag_queue:
+      description: |
+        Queue assigned to tasks of Dags loaded from executable (e.g. Go) bundles.
+        Must be mapped to an executable coordinator in ``[sdk] queue_to_coordinator``.
+      version_added: 3.5.0
+      type: string
+      example: ~
+      default: "golang"
+    java_dag_queue:
+      description: |
+        Queue assigned to tasks of Dags loaded from Java JARs.
+        Must be mapped to a Java coordinator in ``[sdk] queue_to_coordinator``.
+      version_added: 3.5.0
+      type: string
+      example: ~
+      default: "java"
+
 
     dag_bundle_config_list:
       description: |
