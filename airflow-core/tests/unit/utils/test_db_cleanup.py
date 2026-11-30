@@ -276,6 +276,30 @@ class TestDBCleanup:
             for row in res:
                 assert row[0] == expected_to_delete
 
+    @pytest.mark.db_test
+    def test__cleanup_table_deletes_dag_runs_with_null_start_date(self):
+        with create_session() as session:
+            dag_run = DagRun(
+                dag_id="test_null_start_date",
+                run_id="test_null_start_date_run",
+                run_type=DagRunType.MANUAL,
+                start_date=None,
+            )
+            session.add(dag_run)
+            session.commit()
+
+            _cleanup_table(
+                **config_dict["dag_run"].__dict__,
+                clean_before_timestamp=pendulum.now("UTC"),
+                dry_run=False,
+                session=session,
+                table_names=["dag_run"],
+            )
+
+            assert session.scalar(
+                select(func.count()).select_from(DagRun).where(DagRun.run_id == "test_null_start_date_run")
+            ) == 0
+
     @pytest.mark.parametrize(
         ("table_name", "date_add_kwargs", "expected_to_delete", "run_type"),
         [
