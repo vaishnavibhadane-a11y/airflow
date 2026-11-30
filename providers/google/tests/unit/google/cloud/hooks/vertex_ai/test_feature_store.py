@@ -17,12 +17,10 @@
 
 from __future__ import annotations
 
-# CHANGED: added subprocess and sys for the clean-process import test.
 import subprocess
 import sys
 from unittest import mock
 
-# CHANGED: added pytest for parametrize.
 import pytest
 
 from airflow.providers.google.cloud.hooks.vertex_ai.feature_store import FeatureStoreHook
