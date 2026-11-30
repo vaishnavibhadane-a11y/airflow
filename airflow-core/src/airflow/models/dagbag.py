@@ -28,7 +28,7 @@ from uuid import UUID
 
 from cachetools import LRUCache, TTLCache
 from sqlalchemy import String, select
-from sqlalchemy.orm import Mapped, joinedload, mapped_column
+from sqlalchemy.orm import Mapped, joinedload, mapped_column, defer
 
 from airflow._shared.observability.metrics import stats
 from airflow.configuration import conf
@@ -77,6 +77,10 @@ class DBDagBag:
         """
         self.load_op_links = load_op_links
         self._dags: MutableMapping[UUID | str, _CacheEntry] = {}
+        # dag_id -> version id last returned by get_latest_version_of_dag(). Lets that lookup
+        # predict a cache hit, so it only defers the payload columns when they are unlikely to be
+        # needed. Holds one small entry per Dag looked up; a stale value only costs one extra query.
+        self._latest_version_ids: dict[str, UUID | str] = {}
         self._revalidation_interval = conf.getint("core", "min_serialized_dag_update_interval")
         self._lock: RLock | nullcontext = nullcontext()
 
@@ -187,6 +191,7 @@ class DBDagBag:
         with self._lock:
             count = len(self._dags)
             self._dags.clear()
+            self._latest_version_ids.clear()
 
         self._on_cache_clear()
         self._on_cache_size()
@@ -231,13 +236,80 @@ class DBDagBag:
                 yield dag
 
     def get_latest_version_of_dag(self, dag_id: str, *, session: Session) -> SerializedDAG | None:
-        """Get the latest version of a dag by its id."""
+        """Get the latest version of a dag by its id.
+        
+        The latest serialized row is always queried so a newly written version is never missed.
+        Deserialization is skipped when the cache already holds that row's ``dag_version_id`` with
+        the same ``dag_hash``; a hash mismatch means the version was updated in place, so the stale
+        entry is discarded and the current row is deserialized.
+
+        When a hit is expected, the payload columns are deferred so a hit does not transfer or
+        JSON-parse the serialized Dag; they are loaded only if the hit does not materialize.
+        """
+        # Predict a hit: did we return a version for this dag_id before, and is it still cached?
+        with self._lock:
+            known_version_id = self._latest_version_ids.get(dag_id)
+            expect_hit = known_version_id is not None and known_version_id in self._dags
+
+        # Always query the latest row (freshness). Payload is deferred only if a hit is expected.
+        serdag = self._get_latest_serdag(dag_id, session=session, defer_payload=expect_hit)
+        if not serdag:
+            with self._lock:
+                self._latest_version_ids.pop(dag_id, None)
+            return None
+
+        # Compare the latest row with the cache.
+        version_id = serdag.dag_version_id
+        with self._lock:
+            cached = self._dags.get(version_id)
+            if cached is not None:
+                if cached.dag_hash == serdag.dag_hash:
+                    # Just confirmed against the DB: restart the revalidation window so get_dag()
+                    # calls for this version can also skip their hash query.
+                    self._dags[version_id] = cached._replace(last_validated=time.monotonic())
+                else:
+                    # Updated in place (same version id, new content): drop the stale copy.
+                    self._dags.pop(version_id, None)
+                    cached = None
+
+        # Cached hit: reuse the cached Dag, no deserialization
+        if cached is not None:
+            self._on_cache_hit()
+            return cached.dag
+
+        # Cache miss: deserialize and cache, as before.
+        self._on_cache_miss()
+        if expect_hit:
+            # The payload was deferred but is needed after all: load it in one query, dag_hash is
+            # refreshed with it so the cached hash always matches the cached content, even if the
+            # row was updated in place between two queries.
+            session.refresh(serdag, attribute_names=[*_SERDAG_PAYLOAD_COLUMNS, "dag_hash"])
+        if dag := self._read_dag(serdag):
+            with self._lock:
+                self._latest_version_ids[dag_id] = version_id
+        return dag
+
+    @staticmethod
+    def _get_latest_serdag(
+        dag_id: str, *, session: Session, defer_payload: bool
+    ) -> SerializedDagModel | None:
+        """
+        Return the latest SerializedDagModel for ``dag_id``.
+
+        ``_data`` is a JSON Column, so loading it makes the driver parse the whole serialized Dag.
+        With ``defer_payload``, ``_data`` and ``_data_compressed`` are left unloaded so a cache hit
+        only reads the row's metadata.
+        """
         from airflow.models.serialized_dag import SerializedDagModel
 
-        if not (serdag := SerializedDagModel.get(dag_id, session=session)):
-            return None
-        return self._read_dag(serdag)
+        stmt = SerializedDagModel.latest_item_select_object(dag_id)
+        if defer_payload:
+            stmt = stmt.options(
+                *(defer(getattr(SerializedDagModel, column)) for column in _SERDAG_PAYLOAD_COLUMNS)
+            )
+        return session.scalar(stmt)
 
+_SERDAG_PAYLOAD_COLUMNS = ("_data", "_data_compressed")
 
 class CachedDBDagBag(DBDagBag):
     """Retrieve Dags through a configurable, thread-safe cache that emits component metrics."""
