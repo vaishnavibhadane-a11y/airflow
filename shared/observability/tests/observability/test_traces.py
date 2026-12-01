@@ -20,6 +20,8 @@ from __future__ import annotations
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
+from configparser import ConfigParser
+from unittest import mock
 from opentelemetry.sdk.trace.sampling import (
     ALWAYS_OFF,
     ALWAYS_ON,
@@ -35,6 +37,8 @@ from airflow_shared.observability.traces import (
     build_trace_state_entries,
     get_task_span_detail_level,
     new_dagrun_trace_carrier,
+    OverrideableRandomIdGenerator,
+    configure_otel,
 )
 
 
@@ -245,3 +249,54 @@ class TestGetTaskSpanDetailLevel:
 
         span = trace.get_current_span(ctx)
         assert get_task_span_detail_level(span) == 3
+
+
+@mock.patch("opentelemetry.trace.set_tracer_provider", autospec=True)
+@mock.patch("opentelemetry.trace.get_tracer_provider", autospec=True)
+class TestConfigureOtelWithExistingProvider:
+    """
+    Somebody else (auto-instrumentation or a vendor distro) owns the global
+    TracerProvider.
+
+    Airflow should adopt this provider instead of trying to replace it.
+    """
+
+    @staticmethod
+    def _conf(otel_on: bool) -> ConfigParser:
+        conf = ConfigParser()
+        conf.add_section("traces")
+        conf.set("traces", "otel_on", str(otel_on))
+        return conf
+
+    @pytest.mark.parametrize("otel_on", [True, False])
+    def test_patches_id_generator_onto_existing_provider(
+        self, get_provider, set_provider, otel_on
+    ):
+        provider = TracerProvider()
+        get_provider.return_value = provider
+
+        configure_otel(self._conf(otel_on))
+
+        assert isinstance(provider.id_generator, OverrideableRandomIdGenerator)
+        set_provider.assert_not_called()
+
+    def test_keeps_airflow_generator_already_in_place(
+        self, get_provider, set_provider
+    ):
+        generator = OverrideableRandomIdGenerator()
+        provider = TracerProvider(id_generator=generator)
+        get_provider.return_value = provider
+
+        configure_otel(self._conf(otel_on=True))
+
+        assert provider.id_generator is generator
+        set_provider.assert_not_called()
+
+    def test_otel_off_without_a_provider_does_nothing(
+        self, get_provider, set_provider
+    ):
+        get_provider.return_value = trace.ProxyTracerProvider()
+
+        configure_otel(self._conf(otel_on=False))
+
+        set_provider.assert_not_called()

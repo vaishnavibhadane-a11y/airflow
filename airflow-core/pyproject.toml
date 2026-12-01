@@ -344,3 +344,7 @@ shared_distributions = [
     "apache-airflow-shared-plugins-manager",
     "apache-airflow-shared-providers-discovery",
 ]
+
+# Allow OpenTelemetry auto-instrumentation and vendor distros to select Airflow's ID generator.
+[project.entry-points.opentelemetry_id_generator]
+airflow = "airflow._shared.observability.traces:OverrideableRandomIdGenerator"
