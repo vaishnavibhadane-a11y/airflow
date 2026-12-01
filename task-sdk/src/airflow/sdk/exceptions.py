@@ -134,6 +134,10 @@ class AirflowResultException(AirflowException):
         self.value = value
         super().__init__("Task failed with an XCom result")
 
+    def serialize(self):
+        cls = self.__class__
+        return f"{cls.__module__}.{cls.__name__}", (), {"value": self.value}
+
 
 class _AirflowExecuteWithInactiveAssetExecption(AirflowFailException):
     main_message: str
