@@ -75,6 +75,7 @@ from airflow.sdk.exceptions import (
     AirflowFailException,
     AirflowInactiveAssetInInletOrOutletException,
     AirflowRescheduleException,
+    AirflowResultException,
     AirflowRuntimeError,
     AirflowSensorTimeout,
     AirflowTaskTerminated,
@@ -1665,6 +1666,8 @@ def _run_task_and_map_outcome(
         # We should allow retries if the task has defined it.
         log.exception("Task failed with exception")
         log.info("::group::Post Execute")
+        if isinstance(e, AirflowResultException):
+            _push_xcom_if_needed(e.value, ti, log)
         msg, state = _handle_current_task_failed(ti, e, log, context)
         error = e
     except AirflowTaskTerminated as e:

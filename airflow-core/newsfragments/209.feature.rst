@@ -1,0 +1,1 @@
+TaskFlow tasks can raise ``AirflowResultException(value)`` to publish a return XCom while reporting task failure.
