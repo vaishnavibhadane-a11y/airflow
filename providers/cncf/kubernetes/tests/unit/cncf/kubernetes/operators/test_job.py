@@ -21,6 +21,7 @@ import random
 import re
 import string
 import time
+import warnings
 from unittest import mock
 from unittest.mock import patch
 
@@ -1369,6 +1370,45 @@ class TestKubernetesJobOperator:
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_returns_partial_pods_at_deadline(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
+    ):
+        clock = {"now": 0.0}
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            clock["now"] += seconds
+
+        mock_time.monotonic.side_effect = fake_monotonic
+        mock_time.sleep.side_effect = fake_sleep
+        mock_build_find_pod_label_selector.return_value = {
+            "dag_id": "fakedag",
+            "task_id": "faketask",
+        }
+        mock_pod_1 = k8s.V1Pod(metadata=k8s.V1ObjectMeta(name="pod-1", namespace="default"))
+        mock_client.return_value.list_namespaced_pod.return_value = k8s.V1PodList(items=[mock_pod_1])
+
+        op = KubernetesJobOperator(
+            task_id="faketask",
+            parallelism=2,
+            schedule_timeout_seconds=12,
+            startup_check_interval_seconds=5,
+        )
+
+        op.job = k8s.V1Job(metadata=k8s.V1ObjectMeta(name="fakejob", namespace="default"))
+
+        pods = op.get_pods(mock.MagicMock(), mock.MagicMock())
+
+        assert pods == [mock_pod_1]
+        assert [call.args[0] for call in mock_time.sleep.call_args_list] == [5, 5, 2]
+        assert mock_client.return_value.list_namespaced_pod.call_count == 4
+
+    @patch(JOB_OPERATORS_PATH.format("time"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
     def test_get_pods_returns_without_sleeping_when_pod_exists(
         self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
     ):
@@ -1439,6 +1479,11 @@ class TestKubernetesJobOperator:
     def test_discover_pods_retry_number_is_deprecated(self):
         with pytest.warns(AirflowProviderDeprecationWarning, match="discover_pods_retry_number"):
             KubernetesJobOperator(task_id="faketask", parallelism=1, discover_pods_retry_number=2)
+
+    def test_no_deprecation_warning_without_discover_pods_retry_number(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", AirflowProviderDeprecationWarning)
+            KubernetesJobOperator(task_id="faketask", parallelism=1)
 
     @pytest.mark.non_db_test_override
     @pytest.mark.parametrize(
