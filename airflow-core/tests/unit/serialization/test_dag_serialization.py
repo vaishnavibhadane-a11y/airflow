@@ -2973,6 +2973,21 @@ class TestStringifiedDAGs:
             ):
                 BaseSerialization.deserialize(encoded)
 
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            pytest.param(KeyError(), id="keyerror-empty"),
+            pytest.param(KeyError("boom"), id="keyerror-single-arg"),
+            pytest.param(KeyError("a", "b"), id="keyerror-multi-args"),
+            pytest.param(AttributeError(), id="attrerror-empty"),
+            pytest.param(AttributeError("missing"), id="attrerror-single-arg"),
+        ],
+    )
+    def test_builtin_exception_serialization_preserves_args(self, exc):
+        deserialized = BaseSerialization.deserialize(BaseSerialization.serialize(exc))
+        assert type(deserialized) is type(exc)
+        assert deserialized.args == exc.args
+
     @pytest.mark.parametrize("exc_type", [KeyError, AttributeError])
     def test_base_exc_serialize_deserialize_round_trip(self, exc_type):
         """Pins the allow-list to the encode branch, by going through ``serialize`` rather than
@@ -2982,7 +2997,7 @@ class TestStringifiedDAGs:
         assert isinstance(result, exc_type)
         # The encode branch stores ``[var.args]``, so the args arrive nested. Pre-existing shape,
         # asserted as it is rather than as it ought to be.
-        assert result.args == (("boom",),)
+        assert result.args == ("boom",)
 
 
 def test_kubernetes_optional():
