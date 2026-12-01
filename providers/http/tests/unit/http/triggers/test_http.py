@@ -231,6 +231,7 @@ class TestHttpSensorTrigger:
         ("allowlist", "error", "should_raise", "should_sleep"),
         [
             pytest.param(["503"], "503:Service Unavailable", False, True, id="allowlisted-503"),
+            pytest.param(["404", "503"], "503:Service Unavailable", False, True, id="combined-allowlist"),
             pytest.param(["503"], "403:Forbidden", True, False, id="non-allowlisted-403"),
             pytest.param([], "404:Not Found", True, False, id="empty-allowlist-404"),
             pytest.param(None, "404:Not Found", False, True, id="default-allowlist-404"),
