@@ -148,8 +148,8 @@ class KubernetesJobOperator(KubernetesPodOperator):
         self.on_kill_propagation_policy = on_kill_propagation_policy
         if discover_pods_retry_number is not None:
             warnings.warn(
-                "`discover_pods_retry_number` is deprecated and no longer has any effect."
-                "Pod discovery now polls every `startup_check_interval_seconds` seconds"
+                "`discover_pods_retry_number` is deprecated and no longer has any effect. "
+                "Pod discovery now polls every `startup_check_interval_seconds` seconds "
                 "until `schedule_timeout_seconds` has passed.",
                 AirflowProviderDeprecationWarning,
                 stacklevel=2,
@@ -620,7 +620,7 @@ class KubernetesJobOperator(KubernetesPodOperator):
     def get_pods(
         self, pod_request_obj: k8s.V1Pod, context: Context, *, exclude_checked: bool = True
     ) -> Sequence[k8s.V1Pod]:
-        """Return the pods of the job, waiting until they appear or the deadline passess."""
+        """Return the pods of the job, waiting until they appear or the deadline passes."""
         label_selector = self._build_find_pod_label_selector(context, exclude_checked=exclude_checked)
         deadline = time.monotonic() + self.schedule_timeout_seconds
         pod_list: Sequence[k8s.V1Pod] = []
@@ -640,7 +640,7 @@ class KubernetesJobOperator(KubernetesPodOperator):
         if len(pod_list) == 0:
             job_name = self.job.metadata.name if self.job else "<unknown>"
             raise AirflowException(
-                f"No pods found for job {job_name} with labels {label_selector}"
+                f"No pods found for job {job_name} with labels {label_selector} "
                 f"after waiting {self.schedule_timeout_seconds} seconds."
             )
 
