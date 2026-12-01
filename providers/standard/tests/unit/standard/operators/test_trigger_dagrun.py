@@ -140,11 +140,32 @@ class TestDagRunOperator:
                 assert exc_info.value.note == "Test note"
 
             expected_run_id = DagRun.generate_run_id(
-                run_type=DagRunType.MANUAL, run_after=task.run_after
+                run_type=DagRunType.OPERATOR_TRIGGERED, run_after=task.run_after
             ).rsplit("_", 1)[0]
             # rsplit because last few characters are random.
             assert exc_info.value.dag_run_id.rsplit("_", 1)[0] == expected_run_id
             assert task.trigger_run_id.rsplit("_", 1)[0] == expected_run_id  # run_id is saved as attribute
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="Implementation is different for Airflow 2 & 3")
+    @mock.patch(f"{TRIGGER_OP_PATH}.AIRFLOW_V_3_3_PLUS", False)
+    def test_trigger_dagrun_uses_manual_run_type_before_3_3(self):
+        with time_machine.travel("2025-02-18T08:04:46Z", tick=False):
+            task = TriggerDagRunOperator(
+                task_id="test_task",
+                trigger_dag_id=TRIGGERED_DAG_ID,
+                conf={"foo": "bar"},
+                run_after=timezone.datetime(2025, 2, 19, 12, 0, 0),
+            )
+
+            with pytest.raises(DagRunTriggerException) as exc_info:
+                task.execute(context={})
+
+            expected_run_id = DagRun.generate_run_id(
+                run_type=DagRunType.MANUAL, run_after=task.run_after
+            ).rsplit("_", 1)[0]
+
+            assert exc_info.value.dag_run_id.rsplit("_", 1)[0] == expected_run_id
+            assert task.trigger_run_id.rsplit("_", 1)[0] == expected_run_id
 
     @pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="Implementation is different for Airflow 2 & 3")
     def test_trigger_dagrun(self):
@@ -175,7 +196,7 @@ class TestDagRunOperator:
                 assert exc_info.value.note == "Test note"
 
             expected_run_id = DagRun.generate_run_id(
-                run_type=DagRunType.MANUAL, run_after=timezone.utcnow()
+                run_type=DagRunType.OPERATOR_TRIGGERED, run_after=timezone.utcnow()
             ).rsplit("_", 1)[0]
             # rsplit because last few characters are random.
             assert exc_info.value.dag_run_id == expected_run_id
