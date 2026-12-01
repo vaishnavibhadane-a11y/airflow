@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
-from cadwyn import VersionChange, endpoint
+from cadwyn import ResponseInfo, VersionChange, convert_response_to_previous_version_for, endpoint, schema
+
+from airflow.api_fastapi.execution_api.datamodels.taskinstance import TIRunContext, TISuccessStatePayload
 
 
 class RemoveTaskIdentifiersFromXComPostEndpoint(VersionChange):
@@ -29,3 +31,19 @@ class RemoveTaskIdentifiersFromXComPostEndpoint(VersionChange):
         endpoint("/xcoms/{key:path}", ["POST"]).didnt_exist,
         endpoint("/xcoms/{dag_id}/{run_id}/{task_id}/{key:path}", ["POST"]).existed,
     )
+
+
+class AddTaskContextCarrierFields(VersionChange):
+    """Let tasks send OpenTelemetry context to, and receive it from, other tasks of the Dag run."""
+
+    description = __doc__
+
+    instructions_to_migrate_to_previous_version = (
+        schema(TISuccessStatePayload).field("context_carrier").didnt_exist,
+        schema(TIRunContext).field("context_carrier").didnt_exist,
+    )
+
+    @convert_response_to_previous_version_for(TIRunContext)  # type: ignore[arg-type]
+    def remove_context_carrier(response: ResponseInfo) -> None:  # type: ignore[misc]
+        """Strip ``context_carrier`` for older clients."""
+        response.body.pop("context_carrier", None)

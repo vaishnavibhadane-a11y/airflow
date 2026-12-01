@@ -33,9 +33,11 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 from airflow_shared.observability.traces import (
     DEFAULT_TASK_SPAN_DETAIL_LEVEL,
+    MAX_TASK_CARRIER_BYTES,
     TASK_SPAN_DETAIL_LEVEL_KEY,
     build_trace_state_entries,
     get_task_span_detail_level,
+    merge_task_carriers,
     new_dagrun_trace_carrier,
     OverrideableRandomIdGenerator,
     configure_otel,
@@ -249,6 +251,49 @@ class TestGetTaskSpanDetailLevel:
 
         span = trace.get_current_span(ctx)
         assert get_task_span_detail_level(span) == 3
+
+
+class TestMergeTaskCarriers:
+    @pytest.mark.parametrize(
+        ("carrier", "others", "expected"),
+        [
+            pytest.param({"traceparent": "own"}, [], {"traceparent": "own"}, id="nothing-to-merge"),
+            pytest.param(
+                {"traceparent": "own"},
+                [{"traceparent": "other"}],
+                {"traceparent": "own"},
+                id="keeps-own-traceparent",
+            ),
+            pytest.param(
+                {"baggage": "a=1,b=1"},
+                [{"baggage": "b=2"}, {"baggage": "c=3"}],
+                {"baggage": "a=1,b=2,c=3"},
+                id="baggage-last-wins",
+            ),
+            pytest.param(
+                {"tracestate": f"{TASK_SPAN_DETAIL_LEVEL_KEY}=1"},
+                [{"tracestate": f"{TASK_SPAN_DETAIL_LEVEL_KEY}=2,x=1"}, {"tracestate": "x=2"}],
+                {"tracestate": f"x=2,{TASK_SPAN_DETAIL_LEVEL_KEY}=1"},
+                id="tracestate-keeps-airflow-entries",
+            ),
+            pytest.param({}, [{"x-vendor": "1"}, {"x-vendor": "2"}], {"x-vendor": "2"}, id="vendor-fields"),
+            pytest.param(
+                {"baggage": "a=1"},
+                [{"x-vendor": "x" * MAX_TASK_CARRIER_BYTES}, {"baggage": "b=2"}],
+                {"baggage": "a=1,b=2"},
+                id="ignores-oversized",
+            ),
+            pytest.param({}, [{"baggage": "", "tracestate": "!"}], {}, id="drops-empty"),
+            pytest.param(
+                {"traceparent": "own", "a": 1},
+                [{"b": None, "c": "\x00", "d": "\ud800", "\n": "e", 5: "f", "x-vendor": "1"}],
+                {"traceparent": "own", "x-vendor": "1"},
+                id="drops-invalid-fields",
+            ),
+        ],
+    )
+    def test_merge(self, carrier, others, expected):
+        assert merge_task_carriers(carrier, others) == expected
 
 
 @mock.patch("opentelemetry.trace.set_tracer_provider", autospec=True)

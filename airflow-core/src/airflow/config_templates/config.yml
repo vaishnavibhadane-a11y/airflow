@@ -1542,6 +1542,17 @@ traces:
       type: integer
       example: ~
       default: "30000"
+    propagate_task_context:
+      description: |
+        If True, OpenTelemetry context (such as Baggage and TraceState) that a successful task puts in
+        ``ti.downstream_context_carrier`` is made available to its downstream tasks.
+
+        Baggage is added to outgoing requests made by instrumented libraries, so anything a task
+        propagates may reach third parties. Do not propagate sensitive values.
+      version_added: 3.4.0
+      type: boolean
+      example: ~
+      default: "False"
 secrets:
   description: ~
   options:

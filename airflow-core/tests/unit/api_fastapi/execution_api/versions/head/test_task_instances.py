@@ -33,7 +33,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -43,12 +43,17 @@ from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTGenerator, JWTValidator
 from airflow.api_fastapi.execution_api.app import lifespan
 from airflow.api_fastapi.execution_api.datamodels.token import TIClaims, TIToken
-from airflow.api_fastapi.execution_api.routes.task_instances import _emit_task_span
+from airflow.api_fastapi.execution_api.routes.task_instances import (
+    _emit_task_span,
+    _get_upstream_carriers,
+    _get_upstream_span_links,
+)
 from airflow.api_fastapi.execution_api.security import require_auth
 from airflow.exceptions import AirflowSkipException
 from airflow.models import RenderedTaskInstanceFields, TaskReschedule, Trigger
 from airflow.models.asset import AssetActive, AssetAliasModel, AssetEvent, AssetModel
 from airflow.models.dag import DagModel
+from airflow.models.dagbag import DBDagBag
 from airflow.models.log import Log
 from airflow.models.task_state_store import TaskStateStoreModel
 from airflow.models.taskinstance import TaskInstance
@@ -4621,3 +4626,238 @@ class TestEmitTaskSpan:
         }
         _emit_task_span(ti, TaskInstanceState.SUCCESS)
         assert len(self.exporter.get_finished_spans()) == expected_spans
+
+
+TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+RUN_BODY = {
+    "state": "running",
+    "hostname": "h",
+    "unixname": "u",
+    "pid": 1,
+    "start_date": "2024-10-31T12:00:00Z",
+}
+SUCCESS_BODY = {"state": "success", "end_date": "2024-10-31T13:00:00Z"}
+RETRY_BODY = {"state": "up_for_retry", "end_date": "2024-10-31T13:00:00Z"}
+
+
+def _set_carriers(dr, session, flag="01"):
+    """Give the Dag run and each of its task instances a distinct carrier, returning the latter's span ids."""
+    dr.context_carrier = {"traceparent": f"00-{TRACE_ID}-00f067aa0ba902b7-{flag}"}
+    span_ids = {}
+    for span_id, ti in enumerate(dr.get_task_instances(session=session), start=1):
+        ti.context_carrier = {"traceparent": f"00-{TRACE_ID}-{span_id:016x}-{flag}"}
+        span_ids[ti.task_id, ti.map_index] = span_id
+    session.commit()
+    return span_ids
+
+
+class TestUpstreamSpanLinks:
+    def setup_method(self):
+        clear_db_runs()
+        clear_db_serialized_dags()
+
+    def teardown_method(self):
+        clear_db_runs()
+        clear_db_serialized_dags()
+
+    @staticmethod
+    def _get_linked_span_ids(ti, session, dag_bag=None):
+        links = _get_upstream_span_links(ti, dag_bag=dag_bag or DBDagBag(), session=session)
+        return [link.context.span_id for link in links]
+
+    @pytest.fixture
+    def fan_in_run(self, dag_maker):
+        with dag_maker("fan_in", serialized=True):
+            [EmptyOperator(task_id="a"), EmptyOperator(task_id="b")] >> EmptyOperator(task_id="c", retries=1)
+        return dag_maker.create_dagrun()
+
+    @pytest.mark.parametrize(
+        ("flag", "task_id", "expected"),
+        [
+            pytest.param("01", "c", ["a", "b"], id="all-direct-upstream"),
+            pytest.param("01", "a", [], id="no-upstream"),
+            pytest.param("00", "c", [], id="unsampled"),
+        ],
+    )
+    def test_links(self, fan_in_run, session, flag, task_id, expected):
+        span_ids = _set_carriers(fan_in_run, session, flag)
+        ti = fan_in_run.get_task_instance(task_id, session=session)
+
+        assert self._get_linked_span_ids(ti, session) == [span_ids[t, -1] for t in expected]
+
+    def test_unsampled_run_does_not_load_dag(self, fan_in_run, session):
+        _set_carriers(fan_in_run, session, "00")
+        dag_bag = mock.create_autospec(DBDagBag, instance=True)
+
+        self._get_linked_span_ids(fan_in_run.get_task_instance("c", session=session), session, dag_bag)
+
+        dag_bag.get_dag_for_run.assert_not_called()
+
+    def test_invalid_upstream_carriers_are_skipped(self, fan_in_run, session):
+        span_ids = _set_carriers(fan_in_run, session)
+        fan_in_run.get_task_instance("a", session=session).context_carrier = None
+        session.flush()
+        ti = fan_in_run.get_task_instance("c", session=session)
+
+        assert self._get_linked_span_ids(ti, session) == [span_ids["b", -1]]
+
+    @mock.patch("airflow.api_fastapi.execution_api.routes.task_instances.MAX_SPAN_LINKS", 1)
+    def test_number_of_links_is_limited(self, fan_in_run, session):
+        span_ids = _set_carriers(fan_in_run, session)
+        ti = fan_in_run.get_task_instance("c", session=session)
+
+        assert self._get_linked_span_ids(ti, session) == [span_ids["a", -1]]
+
+    def test_mapped_task_group_links_same_map_index(self, dag_maker, session):
+        with dag_maker("mapped", serialized=True):
+
+            @task_group
+            def group(arg):
+                @task
+                def first(arg):
+                    return arg
+
+                @task
+                def second(arg):
+                    return arg
+
+                second(first(arg))
+
+            @task
+            def last():
+                return None
+
+            group.expand(arg=[0, 1, 2]) >> last()
+        dr = dag_maker.create_dagrun()
+        span_ids = _set_carriers(dr, session)
+        tis = {(ti.task_id, ti.map_index): ti for ti in dr.get_task_instances(session=session)}
+
+        assert self._get_linked_span_ids(tis["group.second", 1], session) == [span_ids["group.first", 1]]
+        assert self._get_linked_span_ids(tis["last", -1], session) == [
+            span_ids["group.second", i] for i in range(3)
+        ]
+
+    @pytest.mark.parametrize(
+        ("body", "expected_state"),
+        [(SUCCESS_BODY, State.SUCCESS), (RETRY_BODY, State.UP_FOR_RETRY)],
+    )
+    @pytest.mark.parametrize("lookup_fails", [False, True])
+    def test_state_update(self, client, fan_in_run, session, body, expected_state, lookup_fails):
+        """Links are emitted, and failing to find them does not affect the task's state."""
+        span_ids = _set_carriers(fan_in_run, session)
+        ti = fan_in_run.get_task_instance("c", session=session)
+        ti.set_state(State.RUNNING, session=session)
+        session.commit()
+
+        def fail(**kwargs):
+            kwargs["session"].execute(text("SELECT * FROM no_such_table"))
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider(id_generator=OverrideableRandomIdGenerator())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        routes = "airflow.api_fastapi.execution_api.routes.task_instances"
+        with (
+            mock.patch(f"{routes}.tracer", provider.get_tracer("test")),
+            mock.patch(
+                f"{routes}._get_upstream_carriers",
+                side_effect=fail if lookup_fails else _get_upstream_carriers,
+            ),
+        ):
+            response = client.patch(f"/execution/task-instances/{ti.id}/state", json=body)
+
+        assert response.status_code == 204
+        session.expire_all()
+        assert fan_in_run.get_task_instance("c", session=session).state == expected_state
+        (span,) = exporter.get_finished_spans()
+        assert [link.context.span_id for link in span.links] == (
+            [] if lookup_fails else [span_ids["a", -1], span_ids["b", -1]]
+        )
+
+
+class TestTaskContextPropagation:
+    def setup_method(self):
+        clear_db_runs()
+        clear_db_serialized_dags()
+
+    def teardown_method(self):
+        clear_db_runs()
+        clear_db_serialized_dags()
+
+    @pytest.fixture
+    def chain_run(self, dag_maker, session, time_machine):
+        time_machine.move_to("2024-10-31T12:00:00Z", tick=False)
+        with dag_maker("chain", serialized=True):
+            EmptyOperator(task_id="a") >> EmptyOperator(task_id="b") >> EmptyOperator(task_id="c")
+        dr = dag_maker.create_dagrun()
+        _set_carriers(dr, session)
+        return dr
+
+    @staticmethod
+    def _run(client, dr, task_id, session):
+        ti = dr.get_task_instance(task_id, session=session)
+        ti.set_state(State.QUEUED, session=session)
+        session.commit()
+        response = client.patch(f"/execution/task-instances/{ti.id}/run", json=RUN_BODY)
+        assert response.status_code == 200
+        return response.json().get("context_carrier")
+
+    @staticmethod
+    def _succeed(client, dr, task_id, session, carrier=None):
+        ti = dr.get_task_instance(task_id, session=session)
+        body = SUCCESS_BODY | ({"context_carrier": carrier} if carrier else {})
+        assert client.patch(f"/execution/task-instances/{ti.id}/state", json=body).status_code == 204
+        session.expire_all()
+
+    @conf_vars({("traces", "propagate_task_context"): "True"})
+    def test_context_reaches_all_downstream_tasks(self, client, chain_run, session):
+        own = {
+            t: chain_run.get_task_instance(t, session=session).context_carrier["traceparent"] for t in "abc"
+        }
+
+        self._run(client, chain_run, "a", session)
+        self._succeed(
+            client,
+            chain_run,
+            "a",
+            session,
+            {"traceparent": f"00-{TRACE_ID}-ffffffffffffffff-01", "baggage": "k=v", "tracestate": "x=1"},
+        )
+        expected = {"baggage": "k=v", "tracestate": "x=1"}
+        assert self._run(client, chain_run, "b", session) == {"traceparent": own["b"], **expected}
+        self._succeed(client, chain_run, "b", session)
+        assert self._run(client, chain_run, "c", session) == {"traceparent": own["c"], **expected}
+
+    def test_disabled_by_default(self, client, chain_run, session):
+        before = dict(chain_run.get_task_instance("a", session=session).context_carrier)
+
+        self._run(client, chain_run, "a", session)
+        self._succeed(client, chain_run, "a", session, {"baggage": "k=v"})
+
+        assert chain_run.get_task_instance("a", session=session).context_carrier == before
+        assert self._run(client, chain_run, "b", session) is None
+
+    @conf_vars({("traces", "propagate_task_context"): "True"})
+    def test_invalid_context_does_not_fail_task(self, client, chain_run, session):
+        self._run(client, chain_run, "a", session)
+        ti = chain_run.get_task_instance("a", session=session)
+        ti.context_carrier = {"invalid": 1}
+        session.commit()
+
+        self._succeed(client, chain_run, "a", session, {"x": "\x00", "baggage": "k=v"})
+
+        ti = chain_run.get_task_instance("a", session=session)
+        assert ti.state == State.SUCCESS
+        assert ti.context_carrier == {"baggage": "k=v"}
+
+    @conf_vars({("traces", "propagate_task_context"): "True"})
+    def test_failure_does_not_prevent_start(self, client, chain_run, session):
+        def fail(**kwargs):
+            kwargs["session"].execute(text("SELECT * FROM no_such_table"))
+
+        with mock.patch(
+            "airflow.api_fastapi.execution_api.routes.task_instances._get_upstream_carriers", side_effect=fail
+        ):
+            assert self._run(client, chain_run, "b", session) is None
+
+        session.expire_all()
+        assert chain_run.get_task_instance("b", session=session).state == State.RUNNING

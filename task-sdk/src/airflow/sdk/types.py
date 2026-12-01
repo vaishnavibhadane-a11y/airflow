@@ -145,6 +145,7 @@ class RuntimeTaskInstanceProtocol(Protocol):
     state: TaskInstanceState | None = None
     is_mapped: bool | None = None
     rendered_map_index: str | None = None
+    downstream_context_carrier: dict[str, str]
 
     @property
     def log_url(self) -> str: ...

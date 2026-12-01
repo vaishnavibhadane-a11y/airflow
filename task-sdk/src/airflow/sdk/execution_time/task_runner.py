@@ -26,7 +26,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from itertools import product
 from pathlib import Path
@@ -36,7 +36,7 @@ from urllib.parse import quote
 import attrs
 import lazy_object_proxy
 import structlog
-from opentelemetry import trace
+from opentelemetry import context as otel_context, trace
 from opentelemetry.trace import INVALID_SPAN, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import AwareDatetime, ConfigDict, Field, JsonValue, TypeAdapter
@@ -45,7 +45,7 @@ from structlog.contextvars import bind_contextvars
 from airflow.dag_processing.bundles.base import BaseDagBundle, BundleVersionLock
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.sdk._shared.observability.metrics import stats
-from airflow.sdk._shared.observability.traces import get_task_span_detail_level
+from airflow.sdk._shared.observability.traces import get_task_span_detail_level, get_valid_carrier_fields
 from airflow.sdk._shared.template_rendering import truncate_rendered_value
 from airflow.sdk.api.client import get_hostname, getuser
 from airflow.sdk.api.datamodels._generated import (
@@ -200,16 +200,44 @@ class detail_span:
         return wrapper
 
 
+def _extract_propagated_context(carrier: dict[str, str]) -> otel_context.Context:
+    w3c_context = TraceContextTextMapPropagator().extract(carrier)
+    try:
+        # Importing this raises if OTEL_PROPAGATORS is invalid, which must not fail the task.
+        from opentelemetry import propagate
+
+        ctx = propagate.extract(carrier)
+    except Exception:
+        log.warning("Failed to extract the trace context of upstream tasks", exc_info=True)
+        return w3c_context
+    # Fields of other propagators come from upstream tasks, so only W3C identifies this task's span.
+    return trace.set_span_in_context(trace.get_current_span(w3c_context), ctx)
+
+
+@contextmanager
+def _attach_context(ctx: otel_context.Context):
+    token = otel_context.attach(ctx)
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
 @contextmanager
 def _make_task_span(msg: StartupDetails):
-    parent_context = (
-        TraceContextTextMapPropagator().extract(msg.ti.context_carrier) if msg.ti.context_carrier else None
-    )
+    parent_context: otel_context.Context | None = None
+    attached: AbstractContextManager = nullcontext()
+    if msg.ti_context.context_carrier:
+        parent_context = _extract_propagated_context(msg.ti_context.context_carrier)
+        # Starting a span only makes the span current; this makes e.g. Baggage available to the task.
+        attached = _attach_context(parent_context)
+    elif msg.ti.context_carrier:
+        parent_context = TraceContextTextMapPropagator().extract(msg.ti.context_carrier)
     ti = msg.ti
     span_name = f"worker.{ti.task_id}"
     if ti.map_index is not None and ti.map_index >= 0:
         span_name += f"[{ti.map_index}]"
-    with tracer.start_as_current_span(span_name, context=parent_context) as span:
+    with attached, tracer.start_as_current_span(span_name, context=parent_context) as span:
         span.set_attributes(
             {
                 "airflow.dag_id": ti.dag_id,
@@ -262,6 +290,13 @@ class RuntimeTaskInstance(TaskInstance):
     rendered_map_index: str | None = None
 
     sentry_integration: str = ""
+
+    downstream_context_carrier: dict[str, str] = Field(default_factory=dict)
+    """
+    OpenTelemetry carrier made available to downstream tasks when this task succeeds.
+
+    Requires ``[traces] propagate_task_context``. Populate it with ``opentelemetry.propagate.inject``.
+    """
 
     @property
     def stats_tags(self) -> dict[str, str]:
@@ -1791,6 +1826,8 @@ def _handle_current_task_success(
         outlet_events=outlet_events,
         rendered_map_index=ti.rendered_map_index,
     )
+    if carrier := get_valid_carrier_fields(ti.downstream_context_carrier):
+        msg.context_carrier = carrier
     return msg, TaskInstanceState.SUCCESS
 
 

@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from importlib.metadata import entry_points
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from opentelemetry import context, trace
+from opentelemetry import baggage, context, trace
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
@@ -59,6 +61,8 @@ class OverrideableRandomIdGenerator(RandomIdGenerator):
 
 TASK_SPAN_DETAIL_LEVEL_KEY = "airflow/task_span_detail_level"
 DEFAULT_TASK_SPAN_DETAIL_LEVEL = 1
+# The W3C Baggage limit; also bounds what a task can store in the metadata database.
+MAX_TASK_CARRIER_BYTES = 8192
 
 
 def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> dict[str, str]:
@@ -125,6 +129,68 @@ def new_task_run_carrier(dag_run_context_carrier):
     carrier: dict[str, str] = {}
     TraceContextTextMapPropagator().inject(carrier, context=new_ctx)
     return carrier
+
+
+def get_valid_carrier_fields(carrier: Any) -> dict[str, str]:
+    """Get the fields of ``carrier`` that, like the headers they stand for, are printable ASCII strings."""
+    if not isinstance(carrier, Mapping):
+        return {}
+    return {
+        key: value
+        for key, value in carrier.items()
+        if all(isinstance(item, str) and item.isascii() and item.isprintable() for item in (key, value))
+    }
+
+
+def merge_task_carriers(carrier: Mapping[Any, Any], others: Iterable[Mapping[Any, Any]]) -> dict[str, str]:
+    """
+    Merge the context of other tasks into ``carrier``, later carriers winning on conflicts.
+
+    ``traceparent`` and Airflow's own tracestate entries are always kept from ``carrier``: they
+    identify the span the carrier belongs to and steer Airflow's tracing, so another task must not
+    be able to replace them. A carrier that would push the result over ``MAX_TASK_CARRIER_BYTES``
+    is ignored.
+    """
+    merged = get_valid_carrier_fields(carrier)
+    for other in others:
+        candidate = dict(merged)
+        for key, value in get_valid_carrier_fields(other).items():
+            if key == "traceparent":
+                continue
+            if key == "tracestate":
+                candidate[key] = _merge_trace_state(candidate.get(key, ""), value)
+            elif key == "baggage":
+                candidate[key] = _merge_baggage(candidate.get(key, ""), value)
+            else:
+                candidate[key] = value
+        if sum(len(key) + len(value) for key, value in candidate.items()) > MAX_TASK_CARRIER_BYTES:
+            log.warning("Ignoring task trace context larger than %d bytes.", MAX_TASK_CARRIER_BYTES)
+            continue
+        merged = {key: value for key, value in candidate.items() if value}
+    return merged
+
+
+def _merge_trace_state(current: str, other: str) -> str:
+    trace_state = TraceState.from_header([current])
+    for key, value in TraceState.from_header([other]).items():
+        if key.startswith("airflow/"):
+            continue
+        if key in trace_state:
+            trace_state = trace_state.update(key, value)
+        else:
+            trace_state = trace_state.add(key, value)
+    return trace_state.to_header()
+
+
+def _merge_baggage(current: str, other: str) -> str:
+    propagator = W3CBaggagePropagator()
+    ctx = context.Context()
+    for header in (current, other):
+        for key, value in baggage.get_all(propagator.extract({"baggage": header}, ctx)).items():
+            ctx = baggage.set_baggage(key, value, ctx)
+    carrier: dict[str, str] = {}
+    propagator.inject(carrier, ctx)
+    return carrier.get("baggage", "")
 
 
 def build_trace_state_entries(task_span_detail_level) -> list[tuple[str, str]]:

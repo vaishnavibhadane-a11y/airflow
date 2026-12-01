@@ -107,6 +107,8 @@ class TISuccessStatePayload(StrictBaseModel):
     task_outlets: Annotated[list[AssetProfile], Field(default_factory=list)]
     outlet_events: Annotated[list[dict[str, Any]], Field(default_factory=list)]
     rendered_map_index: str | None = None
+    context_carrier: dict[str, str] | None = None
+    """OpenTelemetry context to make available to downstream tasks."""
 
 
 class TITargetStatePayload(StrictBaseModel):
@@ -433,6 +435,13 @@ class TIRunContext(BaseModel):
     When resuming from deferral, this is set to the task's original ``start_date`` so the
     supervisor uses it instead of ``datetime.now()``.  This ensures ``context["ti"].start_date``
     always reflects when the task *first* started, not when it was rescheduled/resumed.
+    """
+
+    context_carrier: dict[str, str] | None = None
+    """
+    The task's trace context merged with the context propagated by its upstream tasks.
+
+    Only set when ``[traces] propagate_task_context`` is enabled.
     """
 
 
