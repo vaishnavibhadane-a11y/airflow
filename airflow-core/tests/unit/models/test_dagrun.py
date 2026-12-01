@@ -398,6 +398,27 @@ class TestDagRun:
         dr.update_state(session=session)
         assert dr.state == DagRunState.FAILED
 
+    @pytest.mark.parametrize("limit", ["max_active_tis_per_dag", "max_active_tis_per_dagrun"])
+    def test_dagrun_deadlock_with_deleted_ti_and_concurrency_limit(self, dag_maker, session, limit):
+        with dag_maker(schedule=datetime.timedelta(days=1), session=session):
+            op1 = EmptyOperator(task_id="A")
+            op2 = EmptyOperator(task_id="B")
+            op3 = EmptyOperator(task_id="C", **{limit: 1})
+            op1 >> op2 >> op3
+
+        dr = dag_maker.create_dagrun()
+
+        ti_op1: TI = dr.get_task_instance(task_id=op1.task_id, session=session)
+        ti_op2: TI = dr.get_task_instance(task_id=op2.task_id, session=session)
+        ti_op1.set_state(state=TaskInstanceState.SUCCESS, session=session)
+
+        session.delete(ti_op2)
+        session.flush()
+        session.expire_all()
+
+        dr.update_state(session=session)
+        assert dr.state == DagRunState.FAILED
+
     def test_dagrun_no_deadlock_with_restarting(self, dag_maker, session):
         with dag_maker(schedule=datetime.timedelta(days=1)):
             op1 = EmptyOperator(task_id="upstream_task")
