@@ -1214,14 +1214,16 @@ class TestDirectMethodCalls:
         assert isinstance(result["nested"]["set"], tuple)
         assert all(val == "***" for val in result["nested"]["set"])
 
-	
+
 class TestNonStringRedactionForSensitiveKeys:
     """A sensitive key name must redact its value whatever the value's type."""
+
     @pytest.fixture
     def masker(self):
         secrets_masker = SecretsMasker()
         configure_secrets_masker_for_test(secrets_masker)
         return secrets_masker
+
     @pytest.mark.parametrize(
         "value",
         [
@@ -1266,7 +1268,7 @@ class TestNonStringRedactionForSensitiveKeys:
         redacted = masker.redact(original, "test-password-b")
         assert redacted == "***"
         assert masker.merge(redacted, original, "test-password-b") == original
-        
+
     def test_merge_keeps_edited_non_string_value(self, masker):
         """A genuinely updated value still wins over the original."""
         assert masker.merge(5678, 1234, "test-password-b") == 5678
@@ -1288,6 +1290,7 @@ class TestNonStringRedactionForSensitiveKeys:
             "backup_code": "***",
             "meta": ["***", "***", "***"],
         }
+
 
 class TestMixedDataScenarios:
     def test_mixed_structured_unstructured_data(self):
