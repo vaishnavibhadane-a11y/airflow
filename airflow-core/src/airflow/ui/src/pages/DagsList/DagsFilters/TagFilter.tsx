@@ -46,7 +46,7 @@ export const TagFilter = ({
   const { t: translate } = useTranslation("common");
 
   return (
-    <Box maxWidth="300px" minWidth="64px">
+    <Box flex="1" minWidth="64px">
       <Field.Root>
         <ReactSelect
           aria-label={translate("table.filterByTag")}
@@ -57,8 +57,8 @@ export const TagFilter = ({
             }),
             container: (provided) => ({
               ...provided,
-              maxWidth: 300,
               minWidth: 64,
+              width: "100%",
             }),
             control: (provided) => ({
               ...provided,
