@@ -17,9 +17,10 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import time_machine
@@ -42,6 +43,8 @@ pytestmark = pytest.mark.db_test
 STATS_PATH = "airflow.models.dagbag.stats"
 
 CACHE_METRIC_SUFFIXES = ("cache_hit", "cache_miss", "cache_clear", "cache_size")
+
+LATEST_SERDAG_GET = "airflow.models.dagbag.DBDagBag._get_latest_serdag"
 
 # Every namespace a component can report under. CachedDBDagBag builds names from the prefix each
 # component passes in, so the shared plumbing is exercised once per component.
@@ -258,6 +261,336 @@ class TestDBDagBag:
         # The scheduler reads again: it must serve the updated DAG, not the stale cached one.
         with create_session() as session:
             assert set(dag_bag.get_dag(version_id, session=session).task_ids) == {"a", "b"}
+
+        db.clear_db_dags()
+        db.clear_db_serialized_dags()
+        db.clear_db_dag_bundles()
+
+
+def _mock_latest_serdag(version_id: str = "v1", dag_hash: str = "hash1"):
+    """Build a mock SerializedDagModel whose ``dag`` property counts deserializations."""
+    serdag = MagicMock(spec=SerializedDagModel)
+    serdag.dag_version_id = version_id
+    serdag.dag_hash = dag_hash
+    # Each access of ``.dag`` stands for DagSerialization.from_dict() call.
+    dag_property = PropertyMock(side_effect=lambda: MagicMock(spec=SerializedDAG))
+    type(serdag).dag = dag_property
+    return serdag, dag_property
+
+
+class TestGetLatestVersionOfDag:
+    """Cache behaviour of DBDagBag.get_latest_version_of_dag."""
+
+    def setup_method(self):
+        self.dag_bag = DBDagBag()
+        self.session = MagicMock()
+
+    def test_returns_none_when_dag_not_found(self):
+        with patch(LATEST_SERDAG_GET, return_value=None):
+            assert self.dag_bag.get_latest_version_of_dag("missing", session=self.session) is None
+            assert self.dag_bag._dags == {}
+
+    def test_deserializes_and_caches_on_miss(self):
+        serdag, dag_property = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag):
+            dag = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        assert dag_property.call_count == 1
+        assert self.dag_bag._dags["v1"].dag is dag
+        assert self.dag_bag._dags["v1"].dag_hash == "hash1"
+
+    def test_reuses_cached_dag_when_version_and_hash_unchanged(self):
+        serdag, dag_property = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag) as mock_get:
+            first = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            second = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        assert mock_get.call_count == 2
+        assert dag_property.call_count == 1
+        assert second is first
+
+    def test_redeserializes_when_hash_changes_for_same_version(self):
+        """An in-place update (same version id, new hash) must not serve the stale cached Dag."""
+        old_serdag, old_property = _mock_latest_serdag(dag_hash="old")
+        new_serdag, new_property = _mock_latest_serdag(dag_hash="new")
+
+        with patch(LATEST_SERDAG_GET, side_effect=[old_serdag, new_serdag]):
+            old_dag = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            new_dag = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        assert old_property.call_count == 1
+        assert new_property.call_count == 1
+        assert new_dag is not old_dag
+        assert self.dag_bag._dags["v1"].dag is new_dag
+        assert self.dag_bag._dags["v1"].dag_hash == "new"
+
+    def test_deserializes_new_version_and_keeps_old_entry(self):
+        v1, v1_property = _mock_latest_serdag(version_id="v1")
+        v2, v2_property = _mock_latest_serdag(version_id="v2", dag_hash="hash2")
+
+        with patch(LATEST_SERDAG_GET, side_effect=[v1, v2]):
+            dag_v1 = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            dag_v2 = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        assert v1_property.call_count == 1
+        assert v2_property.call_count == 1
+        assert self.dag_bag._dags["v1"].dag is dag_v1
+        assert self.dag_bag._dags["v2"].dag is dag_v2
+
+    def test_cache_hit_restarts_revalidation_window(self):
+        """A confirmed hit refreshes last_validated so get_dag() can skip its hash query."""
+        serdag, _ = _mock_latest_serdag()
+        cached_dag = MagicMock(spec=SerializedDAG)
+        self.dag_bag._dags["v1"] = _CacheEntry(cached_dag, "hash1", 0.0)
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag):
+            assert self.dag_bag.get_latest_version_of_dag("dag", session=self.session) is cached_dag
+
+        assert self.dag_bag._dags["v1"].last_validated > 0.0
+        assert self.dag_bag.get_dag("v1", session=self.session) is cached_dag
+        self.session.scalar.assert_not_called()
+
+    def test_defers_payload_only_when_a_hit_is_expected(self):
+        """Cold lookups load the full row in one query; known, cached Dags defer the payload."""
+        serdag, _ = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag) as mock_get:
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        assert [c.kwargs["defer_payload"] for c in mock_get.call_args_list] == [False, True]
+        # Neither call needed to load a deferred payload
+        self.session.refresh.assert_not_called()
+
+    def test_loads_deferred_payload_when_expected_hit_misses(self):
+        """If the Dag changed since the last lookup, the deferred payload and hash are loaded."""
+        old_serdag, _ = _mock_latest_serdag(dag_hash="old")
+        new_serdag, new_property = _mock_latest_serdag(dag_hash="new")
+
+        with patch(LATEST_SERDAG_GET, side_effect=[old_serdag, new_serdag]):
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            new_dag = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        self.session.refresh.assert_called_once_with(
+            new_serdag, attribute_names=["_data", "_data_compressed", "dag_hash"]
+        )
+
+        assert new_property.call_count == 1
+        assert self.dag_bag._dags["v1"].dag is new_dag
+
+    def test_does_not_defer_after_cache_entry_is_evicted(self):
+        serdag, _ = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag) as mock_get:
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            self.dag_bag._dags.pop("v1")
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+
+        assert [c.kwargs["defer_payload"] for c in mock_get.call_args_list] == [False, False]
+        self.session.refresh.assert_not_called()
+
+    def test_forgets_dag_that_no_longer_exists(self):
+        serdag, _ = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, side_effect=[serdag, None]):
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            assert self.dag_bag.get_latest_version_of_dag("dag", session=self.session) is None
+
+        assert "dag" not in self.dag_bag._latest_version_ids
+
+    def test_clear_cache_forgets_latest_version(self):
+        serdag, _ = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag):
+            self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
+        self.dag_bag.clear_cache()
+
+        assert self.dag_bag._latest_version_ids == {}
+
+    @pytest.mark.parametrize(
+        ("cache_size", "cache_ttl", "expected_type", "expected_maxsize"),
+        [
+            pytest.param(10, 0, LRUCache, 10, id="size_only_lru"),
+            pytest.param(10, 60, TTLCache, 10, id="size_and_ttl_bounded_ttl"),
+            pytest.param(0, 60, TTLCache, math.inf, id="ttl_only_uncapped"),
+            pytest.param(0, 0, dict, None, id="no_eviction"),
+        ],
+    )
+    def test_latest_version_ids_bounded_like_dag_cache(
+        self, cache_size, cache_ttl, expected_type, expected_maxsize
+    ):
+        """The hit-prediction map must never outgrow or outlive the Dag Cache it predicts for."""
+        dag_bag = _stub_dag_bag(cache_size=cache_size, cache_ttl=cache_ttl)
+
+        assert type(dag_bag._latest_version_ids) is type(dag_bag._dags)
+        assert isinstance(dag_bag._latest_version_ids, expected_type)
+        if expected_maxsize is not None:
+            assert dag_bag._latest_version_ids.maxsize == dag_bag._dags.maxsize == expected_maxsize
+        if cache_ttl:
+            assert dag_bag._latest_version_ids.ttl == dag_bag._dags.ttl == cache_ttl
+
+    def test_latest_version_ids_evicts_beyond_cache_size(self):
+        dag_bag = _stub_dag_bag(cache_size=2)
+
+        for i in range(3):
+            serdag, _ = _mock_latest_serdag(version_id=f"v{i}", dag_hash=f"h{i}")
+            with patch(LATEST_SERDAG_GET, return_value=serdag):
+                dag_bag.get_latest_version_of_dag(f"dag{i}", session=self.session)
+
+        assert len(dag_bag._latest_version_ids) == 2
+        assert "dag0" not in dag_bag._latest_version_ids
+
+    @patch("airflow.models.dagbag.stats")
+    def test_emits_miss_then_hit_metrics(self, mock_stats):
+        dag_bag = _stub_dag_bag(cache_size=10)
+        serdag, _ = _mock_latest_serdag()
+
+        with patch(LATEST_SERDAG_GET, return_value=serdag):
+            dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            mock_stats.incr.assert_called_with(f"{STUB_PREFIX}.cache_miss")
+            dag_bag.get_latest_version_of_dag("dag", session=self.session)
+            mock_stats.incr.assert_called_with(f"{STUB_PREFIX}.cache_hit")
+
+    def test_end_to_end_skips_deserialization_until_dag_changes(self):
+        """Against the real DB: unchanged lookups reuse the cache, an in-place update is re-read."""
+        from airflow.serialization.serialized_objects import DagSerialization
+
+        dag_id = "latest_version_cache_dag"
+        bundle_name = "testing"
+        db.clear_db_dags()
+        db.clear_db_serialized_dags()
+        db.clear_db_dag_bundles()
+
+        def make_lazy(task_ids):
+            with DAG(dag_id, schedule=None) as dag:
+                for task_id in task_ids:
+                    EmptyOperator(task_id=task_id)
+            return LazyDeserializedDAG.from_dag(dag)
+
+        # Process-lived, cached bag like the API server's.
+        dag_bag = _stub_dag_bag(cache_size=64)
+
+        with create_session() as session:
+            session.add(DagBundleModel(name=bundle_name))
+            session.flush()
+            session.add(DagModel(dag_id=dag_id, bundle_name=bundle_name))
+            session.flush()
+            SerializedDagModel.write_dag(make_lazy(["a"]), bundle_name=bundle_name, session=session)
+            session.commit()
+
+        with patch.object(DagSerialization, "from_dict", wraps=DagSerialization.from_dict) as from_dict:
+            # Three "requests", each with its own session, for an unchanged Dag.
+            for _ in range(3):
+                with create_session() as session:
+                    dag = dag_bag.get_latest_version_of_dag(dag_id, session=session)
+                    assert set(dag.task_ids) == {"a"}
+            assert from_dict.call_count == 1
+
+            # The dag processor rewrites the version in place (no task instances yet).
+            with create_session() as session:
+                assert SerializedDagModel.write_dag(
+                    make_lazy(["a", "b"]), bundle_name=bundle_name, session=session
+                )
+                session.commit()
+
+            with create_session() as session:
+                dag = dag_bag.get_latest_version_of_dag(dag_id, session=session)
+                assert set(dag.task_ids) == {"a", "b"}
+            assert from_dict.call_count == 2
+
+            # And the updated Dag is cached again.
+            with create_session() as session:
+                dag_bag.get_latest_version_of_dag(dag_id, session=session)
+            assert from_dict.call_count == 2
+
+        db.clear_db_dags()
+        db.clear_db_serialized_dags()
+        db.clear_db_dag_bundles()
+
+    @pytest.mark.parametrize("compress", [False, True], ids=["json", "compressed"])
+    def test_cache_hit_does_not_payload_columns(self, compress):
+        """A hit reads only row metadata; the payload is loaded once, and only on a miss."""
+        from sqlalchemy import event
+
+        from airflow import settings
+
+        dag_id = "latest_version_payload_dag"
+        bundle_name = "testing"
+        db.clear_db_dags()
+        db.clear_db_serialized_dags()
+        db.clear_db_dag_bundles()
+
+        with DAG(dag_id, schedule=None) as dag:
+            EmptyOperator(task_id="a")
+
+        with (
+            patch("airflow.models.serialized_dag._COMPRESS_SERIALIZED_DAGS", compress),
+            create_session() as session,
+        ):
+            session.add(DagBundleModel(name=bundle_name))
+            session.flush()
+            session.add(DagModel(dag_id=dag_id, bundle_name=bundle_name))
+            session.flush()
+            SerializedDagModel.write_dag(
+                LazyDeserializedDAG.from_dag(dag), bundle_name=bundle_name, session=session
+            )
+            session.commit()
+
+        dag_bag = _stub_dag_bag(cache_size=64)
+        payload_column = re.compile(r"serialized_dag\.data(?:_compressed)?\b")
+
+        def payload_selects(statements):
+            return [
+                s for s in statements if s.lstrip().upper().startswith("SELECT") and payload_column.search(s)
+            ]
+
+        def lookup():
+            statements: list[str] = []
+
+            def capture(conn, cursor, statement, *args):
+                statements.append(statement)
+
+            event.listen(settings.engine, "before_cursor_execute", capture)
+            try:
+                with create_session() as session:
+                    dag = dag_bag.get_latest_version_of_dag(dag_id, session=session)
+            finally:
+                event.remove(settings.engine, "before_cursor_execute", capture)
+            return dag, statements
+
+        def serdag_selects(statements):
+            return [
+                s for s in statements if s.lstrip().upper().startswith("SELECT") and "serialized_dag" in s
+            ]
+
+        dag, cold_statements = lookup()
+        assert set(dag.task_ids) == {"a"}
+        assert len(serdag_selects(cold_statements)) == 1
+        assert len(serdag_selects(cold_statements)) == 1
+
+        cached_dag, hit_statements = lookup()
+        assert cached_dag is dag
+        assert len(serdag_selects(hit_statements)) == 1
+        assert payload_selects(hit_statements) == []
+
+        with DAG(dag_id, schedule=None) as changed_dag:
+            EmptyOperator(task_id="a")
+            EmptyOperator(task_id="b")
+        with (
+            patch("airflow.models.serialized_dag._COMPRESS_SERIALIZED_DAGS", compress),
+            create_session() as session,
+        ):
+            assert SerializedDagModel.write_dag(
+                LazyDeserializedDAG.from_dag(changed_dag), bundle_name=bundle_name, session=session
+            )
+            session.commit()
+
+        changed, changed_statements = lookup()
+        assert set(changed.task_ids) == {"a", "b"}
+        assert len(serdag_selects(changed_statements)) == 2
+        assert len(payload_selects(changed_statements)) == 1
 
         db.clear_db_dags()
         db.clear_db_serialized_dags()
