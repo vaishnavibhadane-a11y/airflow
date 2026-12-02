@@ -119,6 +119,9 @@ tracer = trace.get_tracer(__name__)
 
 # The OpenTelemetry SDK default; keeps the lookup bounded for large mapped upstream tasks.
 MAX_SPAN_LINKS = 128
+# The merged carrier is capped in bytes anyway, so reading every carrier of a large mapped
+# upstream task at each task start would cost much and add little.
+MAX_MERGED_UPSTREAM_CARRIERS = 128
 
 
 @ti_id_router.patch(
@@ -593,7 +596,7 @@ def _get_upstream_carriers(
     map_index: int,
     dag_bag: DagBagDep,
     session: SessionDep,
-    limit: int | None = None,
+    limit: int,
 ) -> list[dict[str, str]]:
     """Get the trace carriers of the direct upstream task instances the given one depends on."""
     dag = dag_bag.get_dag_for_run(dag_run=dag_run, session=session)
@@ -685,6 +688,7 @@ def _merge_upstream_context(
                     map_index=map_index,
                     dag_bag=dag_bag,
                     session=session,
+                    limit=MAX_MERGED_UPSTREAM_CARRIERS,
                 ),
             )
             # Stored so that the context also reaches tasks further downstream.

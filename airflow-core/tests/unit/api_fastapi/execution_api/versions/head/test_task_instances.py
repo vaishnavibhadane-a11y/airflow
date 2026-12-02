@@ -4827,6 +4827,20 @@ class TestTaskContextPropagation:
         self._succeed(client, chain_run, "b", session)
         assert self._run(client, chain_run, "c", session) == {"traceparent": own["c"], **expected}
 
+    @mock.patch("airflow.api_fastapi.execution_api.routes.task_instances.MAX_MERGED_UPSTREAM_CARRIERS", 1)
+    @conf_vars({("traces", "propagate_task_context"): "True"})
+    def test_number_of_merged_carriers_is_limited(self, client, dag_maker, session, time_machine):
+        time_machine.move_to("2024-10-31T12:00:00Z", tick=False)
+        with dag_maker("fan_in", serialized=True):
+            [EmptyOperator(task_id="a"), EmptyOperator(task_id="b")] >> EmptyOperator(task_id="c")
+        dr = dag_maker.create_dagrun()
+        _set_carriers(dr, session)
+        for task_id in "ab":
+            self._run(client, dr, task_id, session)
+            self._succeed(client, dr, task_id, session, {"baggage": f"{task_id}=1"})
+
+        assert self._run(client, dr, "c", session)["baggage"] == "a=1"
+
     def test_disabled_by_default(self, client, chain_run, session):
         before = dict(chain_run.get_task_instance("a", session=session).context_carrier)
 
