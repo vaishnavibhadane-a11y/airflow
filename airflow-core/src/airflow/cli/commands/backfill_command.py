@@ -91,18 +91,23 @@ def create_backfill(args) -> None:
         )
         for k, v in params.items():
             console.print(f"    - {k} = {v}")
-        with create_session() as session:
-            infos = _do_dry_run(
-                dag_id=args.dag_id,
-                from_date=args.from_date,
-                to_date=args.to_date,
-                reverse=args.run_backwards,
-                reprocess_behavior=reprocess_behavior or ReprocessBehavior.NONE,
-                dag_run_conf=dag_run_conf,
-                task_ids=task_ids,
-                session=session,
-            )
+        try:
+            with create_session() as session:
+                infos = _do_dry_run(
+                    dag_id=args.dag_id,
+                    from_date=args.from_date,
+                    to_date=args.to_date,
+                    reverse=args.run_backwards,
+                    reprocess_behavior=reprocess_behavior or ReprocessBehavior.NONE,
+                    dag_run_conf=dag_run_conf,
+                    task_ids=task_ids,
+                    session=session,
+                )
+        except (NoBackfillRunsToCreate, InvalidBackfillTaskIds) as e:
+            console.print(f"[red]{e}[/red]")
+            raise SystemExit(1)
         console.print("Runs to be attempted:")
+
         rows = [
             dict(logical_date=d.logical_date, partition_key=d.partition_key, partition_date=d.partition_date)
             for d in infos

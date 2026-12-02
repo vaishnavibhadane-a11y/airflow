@@ -409,3 +409,26 @@ class TestCliBackfill:
         with pytest.raises(SystemExit) as exc_info:
             airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
         assert exc_info.value.code == 1
+
+    @mock.patch("airflow.cli.commands.backfill_command._do_dry_run", autospec=True)
+    def test_backfill_dry_run_invalid_task_ids_exits_cleanly(self, mock_dry_run):
+        """InvalidBackfillTaskIds on --dry-run exits with code 1 and prints a friendly error."""
+        from airflow.models.backfill import InvalidBackfillTaskIds
+
+        mock_dry_run.side_effect = InvalidBackfillTaskIds("Task IDs ['unknown'] were not found in Dag.")
+        args = [
+            "backfill",
+            "create",
+            "--dag-id",
+            "example_bash_operator",
+            "--from-date",
+            DEFAULT_DATE.isoformat(),
+            "--to-date",
+            DEFAULT_DATE.isoformat(),
+            "--task-ids",
+            "unknown",
+            "--dry-run",
+        ]
+        with pytest.raises(SystemExit) as exc_info:
+            airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
+        assert exc_info.value.code == 1
