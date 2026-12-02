@@ -36,6 +36,8 @@ import pytest
 from sqlalchemy import select
 
 from airflow import settings
+from airflow.dag_processing.bundles.local import LocalDagBundle
+from airflow.dag_processing.bundles.manager import _InternalBundleConfig
 from airflow.dag_processing.dagbag import (
     BundleDagBag,
     DagBag,
@@ -97,54 +99,13 @@ class TestValidateExecutorFields:
     """Comprehensive tests for _validate_executor_fields function."""
 
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_multi_team_disabled_ignores_bundle_name(self, mock_lookup):
-        """Test that when multi_team is disabled, bundle_name is ignored and no team lookup occurs."""
-        with DAG("test-dag", schedule=None) as dag:
-            BaseOperator(task_id="t1", executor="test.executor")
-
-        # multi_team disabled by default, no need to add conf_vars
-        _validate_executor_fields(dag, bundle_name="some_bundle")
-
-        # Should call ExecutorLoader without team_name (defaults to None)
-        mock_lookup.assert_called_once_with("test.executor", team_name=None, validate_teams=False)
-
-    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager")
-    @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_multi_team_enabled_bundle_exists_with_team(self, mock_lookup, mock_manager_class):
-        """Test successful team lookup when bundle exists and has team_name."""
-        # Setup mock bundle manager
-        mock_bundle_config = mock.MagicMock()
-        mock_bundle_config.team_name = "test_team"
-
-        mock_manager = mock_manager_class.return_value
-        mock_manager._bundle_config = {"test_bundle": mock_bundle_config}
-
+    def test_team_name_used_for_executor_lookup(self, mock_lookup):
         with DAG("test-dag", schedule=None) as dag:
             BaseOperator(task_id="t1", executor="team.executor")
 
-        with conf_vars({("core", "multi_team"): "True"}):
-            _validate_executor_fields(dag, bundle_name="test_bundle")
+        _validate_executor_fields(dag, dag_team_name="test_team")
 
-        # Should call ExecutorLoader with team from bundle config
         mock_lookup.assert_called_once_with("team.executor", team_name="test_team", validate_teams=False)
-
-    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager")
-    @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_multi_team_enabled_bundle_exists_no_team(self, mock_lookup, mock_manager_class):
-        """Test when bundle exists but has no team_name (None or empty)."""
-        mock_bundle_config = mock.MagicMock()
-        mock_bundle_config.team_name = None  # No team associated
-
-        mock_manager = mock_manager_class.return_value
-        mock_manager._bundle_config = {"test_bundle": mock_bundle_config}
-
-        with DAG("test-dag", schedule=None) as dag:
-            BaseOperator(task_id="t1", executor="test.executor")
-
-        with conf_vars({("core", "multi_team"): "True"}):
-            _validate_executor_fields(dag, bundle_name="test_bundle")
-
-        mock_lookup.assert_called_once_with("test.executor", team_name=None, validate_teams=False)
 
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
     def test_multiple_tasks_with_executors(self, mock_lookup):
@@ -162,34 +123,26 @@ class TestValidateExecutorFields:
         mock_lookup.assert_any_call("executor1", team_name=None, validate_teams=False)
         mock_lookup.assert_any_call("executor2", team_name=None, validate_teams=False)
 
-    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager")
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_executor_validation_failure_with_team(self, mock_lookup, mock_manager_class):
+    def test_executor_validation_failure_with_team(self, mock_lookup):
         """Test executor validation failure when team is associated (team-specific error)."""
-        mock_bundle_config = mock.MagicMock()
-        mock_bundle_config.team_name = "test_team"
-
-        mock_manager = mock_manager_class.return_value
-        mock_manager._bundle_config = {"test_bundle": mock_bundle_config}
-
         # ExecutorLoader raises exception
         mock_lookup.side_effect = UnknownExecutorException("Executor not found")
 
         with DAG("test-dag", schedule=None) as dag:
             BaseOperator(task_id="task1", executor="invalid.executor")
 
-        with conf_vars({("core", "multi_team"): "True"}):
-            with pytest.raises(
-                UnknownExecutorException,
-                match=re.escape(
-                    "Task 'task1' specifies executor 'invalid.executor', which is not available "
-                    "for team 'test_team' (the team associated with DAG 'test-dag') or as a global executor. "
-                    "Make sure 'invalid.executor' is configured for team 'test_team' or globally in your "
-                    "[core] executors configuration, or update the task's executor to use one of the "
-                    "configured executors for team 'test_team' or available global executors."
-                ),
-            ):
-                _validate_executor_fields(dag, bundle_name="test_bundle")
+        with pytest.raises(
+            UnknownExecutorException,
+            match=re.escape(
+                "Task 'task1' specifies executor 'invalid.executor', which is not available "
+                "for team 'test_team' (the team associated with DAG 'test-dag') or as a global executor. "
+                "Make sure 'invalid.executor' is configured for team 'test_team' or globally in your "
+                "[core] executors configuration, or update the task's executor to use one of the "
+                "configured executors for team 'test_team' or available global executors."
+            ),
+        ):
+            _validate_executor_fields(dag, dag_team_name="test_team")
 
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
     def test_executor_validation_failure_no_team(self, mock_lookup):
@@ -208,85 +161,61 @@ class TestValidateExecutorFields:
                     "executor to use one of the configured executors."
                 ),
             ):
-                _validate_executor_fields(dag)  # No bundle_name
+                _validate_executor_fields(dag)  # No team
 
-    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager")
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_global_executor_fallback_success(self, mock_lookup, mock_manager_class):
+    def test_global_executor_fallback_success(self, mock_lookup):
         """Test that team-specific executor failure falls back to global executor successfully."""
-        mock_bundle_config = mock.MagicMock()
-        mock_bundle_config.team_name = "test_team"
-
-        mock_manager = mock_manager_class.return_value
-        mock_manager._bundle_config = {"test_bundle": mock_bundle_config}
-
         # First call (team-specific) fails, second call (global) succeeds
         mock_lookup.side_effect = [UnknownExecutorException("Team executor not found"), None]
 
         with DAG("test-dag", schedule=None) as dag:
             BaseOperator(task_id="task1", executor="global.executor")
 
-        with conf_vars({("core", "multi_team"): "True"}):
-            # Should not raise exception due to global fallback
-            _validate_executor_fields(dag, bundle_name="test_bundle")
+        # Should not raise exception due to global fallback
+        _validate_executor_fields(dag, dag_team_name="test_team")
 
         # Should call lookup twice: first for team, then for global
         assert mock_lookup.call_count == 2
         mock_lookup.assert_any_call("global.executor", team_name="test_team", validate_teams=False)
         mock_lookup.assert_any_call("global.executor", team_name=None, validate_teams=False)
 
-    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager")
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_global_executor_fallback_failure(self, mock_lookup, mock_manager_class):
+    def test_global_executor_fallback_failure(self, mock_lookup):
         """Test that when both team-specific and global executors fail, appropriate error is raised."""
-        mock_bundle_config = mock.MagicMock()
-        mock_bundle_config.team_name = "test_team"
-
-        mock_manager = mock_manager_class.return_value
-        mock_manager._bundle_config = {"test_bundle": mock_bundle_config}
-
         # Both calls fail
         mock_lookup.side_effect = UnknownExecutorException("Executor not found")
 
         with DAG("test-dag", schedule=None) as dag:
             BaseOperator(task_id="task1", executor="unknown.executor")
 
-        with conf_vars({("core", "multi_team"): "True"}):
-            with pytest.raises(
-                UnknownExecutorException,
-                match=re.escape(
-                    "Task 'task1' specifies executor 'unknown.executor', which is not available "
-                    "for team 'test_team' (the team associated with DAG 'test-dag') or as a global executor. "
-                    "Make sure 'unknown.executor' is configured for team 'test_team' or globally in your "
-                    "[core] executors configuration, or update the task's executor to use one of the "
-                    "configured executors for team 'test_team' or available global executors."
-                ),
-            ):
-                _validate_executor_fields(dag, bundle_name="test_bundle")
+        with pytest.raises(
+            UnknownExecutorException,
+            match=re.escape(
+                "Task 'task1' specifies executor 'unknown.executor', which is not available "
+                "for team 'test_team' (the team associated with DAG 'test-dag') or as a global executor. "
+                "Make sure 'unknown.executor' is configured for team 'test_team' or globally in your "
+                "[core] executors configuration, or update the task's executor to use one of the "
+                "configured executors for team 'test_team' or available global executors."
+            ),
+        ):
+            _validate_executor_fields(dag, dag_team_name="test_team")
 
         # Should call lookup twice: first for team, then for global fallback
         assert mock_lookup.call_count == 2
         mock_lookup.assert_any_call("unknown.executor", team_name="test_team", validate_teams=False)
         mock_lookup.assert_any_call("unknown.executor", team_name=None, validate_teams=False)
 
-    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager")
     @patch.object(ExecutorLoader, "lookup_executor_name_by_str")
-    def test_team_specific_executor_success_no_fallback(self, mock_lookup, mock_manager_class):
+    def test_team_specific_executor_success_no_fallback(self, mock_lookup):
         """Test that when team-specific executor succeeds, global fallback is not attempted."""
-        mock_bundle_config = mock.MagicMock()
-        mock_bundle_config.team_name = "test_team"
-
-        mock_manager = mock_manager_class.return_value
-        mock_manager._bundle_config = {"test_bundle": mock_bundle_config}
-
         # First call (team-specific) succeeds
         mock_lookup.return_value = None
 
         with DAG("test-dag", schedule=None) as dag:
             BaseOperator(task_id="task1", executor="team.executor")
 
-        with conf_vars({("core", "multi_team"): "True"}):
-            _validate_executor_fields(dag, bundle_name="test_bundle")
+        _validate_executor_fields(dag, dag_team_name="test_team")
 
         # Should only call lookup once for team-specific executor
         mock_lookup.assert_called_once_with("team.executor", team_name="test_team", validate_teams=False)
@@ -342,6 +271,60 @@ def test_validate_executor_field():
         BaseOperator(task_id="t1", executor="test.custom.executor")
     with patch.object(ExecutorLoader, "lookup_executor_name_by_str"):
         _validate_executor_fields(dag)
+
+
+class TestDagBagBundleTeamName:
+    @pytest.mark.parametrize(
+        ("multi_team", "bundle_name", "expected", "expected_manager_calls"),
+        [
+            ("True", "test_bundle", "test_team", 1),
+            ("True", "bundle_without_team", None, 1),
+            ("False", "test_bundle", None, 0),
+            ("True", None, None, 0),
+        ],
+    )
+    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager", autospec=True)
+    def test_bundle_team_name(
+        self, mock_manager_class, multi_team, bundle_name, expected, expected_manager_calls
+    ):
+        mock_manager_class.return_value._bundle_config = {
+            "test_bundle": _InternalBundleConfig(
+                bundle_class=LocalDagBundle, kwargs={}, team_name="test_team"
+            ),
+            "bundle_without_team": _InternalBundleConfig(
+                bundle_class=LocalDagBundle, kwargs={}, team_name=None
+            ),
+        }
+        dagbag = DagBag(dag_folder=os.devnull, collect_dags=False, bundle_name=bundle_name)
+
+        with conf_vars({("core", "multi_team"): multi_team}):
+            assert dagbag._bundle_team_name == expected
+
+        assert mock_manager_class.call_count == expected_manager_calls
+
+    @conf_vars({("core", "multi_team"): "True"})
+    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager", autospec=True)
+    def test_bundle_config_parsed_once_for_file_with_many_dags(self, mock_manager_class, tmp_path):
+        mock_manager_class.return_value._bundle_config = {
+            "test_bundle": _InternalBundleConfig(bundle_class=LocalDagBundle, kwargs={})
+        }
+        dag_file = tmp_path / "many_dags.py"
+        dag_file.write_text(
+            textwrap.dedent(
+                """
+                from airflow.sdk import DAG
+
+                for i in range(3):
+                    with DAG(f"dag_{i}", schedule=None):
+                        pass
+                """
+            )
+        )
+
+        dagbag = BundleDagBag(dag_folder=dag_file, bundle_path=tmp_path, bundle_name="test_bundle")
+
+        assert len(dagbag.dags) == 3
+        mock_manager_class.assert_called_once()
 
 
 class TestDagBag:
