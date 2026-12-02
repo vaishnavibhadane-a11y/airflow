@@ -1656,6 +1656,7 @@ class ActivitySubprocess(WatchedSubprocess):
                 task_outlets=msg.task_outlets,
                 outlet_events=msg.outlet_events,
                 rendered_map_index=self._rendered_map_index,
+                context_carrier=msg.context_carrier,
             )
             self._terminal_state = msg.state
         elif isinstance(msg, RetryTask):

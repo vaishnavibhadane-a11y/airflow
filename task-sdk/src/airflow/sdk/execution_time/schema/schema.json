@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "api_version": "2026-06-16",
+  "api_version": "2026-11-23",
   "description": "Apache Airflow SDK Supervisor Schema",
   "$defs": {
     "AssetAliasReferenceAssetEventDagRun": {
@@ -906,6 +906,18 @@
         "bundle_name": {
           "title": "Bundle Name",
           "type": "string"
+        },
+        "team_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Team Name"
         },
         "callback_requests": {
           "items": {
@@ -3845,6 +3857,21 @@
           "default": null,
           "title": "Rendered Map Index"
         },
+        "context_carrier": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Carrier"
+        },
         "type": {
           "const": "SucceedTask",
           "default": "SucceedTask",
@@ -4851,6 +4878,21 @@
           ],
           "default": null,
           "title": "Start Date"
+        },
+        "context_carrier": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Carrier"
         }
       },
       "required": [

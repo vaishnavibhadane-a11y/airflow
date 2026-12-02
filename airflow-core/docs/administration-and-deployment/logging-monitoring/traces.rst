@@ -87,6 +87,63 @@ Custom spans created this way are automatically nested as children of the Airflo
 task span when tracing is enabled. When tracing is disabled, the no-op tracer provided by
 the OpenTelemetry API is used, so tasks run without any overhead.
 
+Task Dependencies in Traces
+---------------------------
+
+Every task span is a child of the Dag run span. Since a task can have several upstream tasks, dependencies
+are recorded as `span links <https://opentelemetry.io/docs/concepts/signals/traces/#span-links>`__ to the
+spans of the direct upstream task instances. At most 128 links are recorded per task span. A link can point
+to a span that does not exist, for example if the upstream task was skipped by the scheduler.
+
+Propagating Context to Downstream Tasks
+---------------------------------------
+
+.. versionadded:: 3.4.0
+
+A task can pass OpenTelemetry context, such as Baggage or TraceState, to the tasks downstream of it. This is
+disabled by default. To enable it, set the following on the API server:
+
+.. code-block:: ini
+
+    [traces]
+    propagate_task_context = True
+
+Inject the context to propagate into ``ti.downstream_context_carrier``. It is available as the current
+OpenTelemetry context in all downstream tasks:
+
+.. code-block:: python
+
+    from opentelemetry import baggage, propagate
+
+    from airflow.sdk import task
+
+
+    @task
+    def produce(ti=None):
+        ctx = baggage.set_baggage("customer_tier", "gold")
+        propagate.inject(ti.downstream_context_carrier, context=ctx)
+
+
+    @task
+    def consume():
+        print(baggage.get_baggage("customer_tier"))
+
+
+    produce() >> consume()
+
+* Only tasks that succeed can add context, and context does not pass through tasks that never ran.
+* When several upstream tasks set the same key, the last one wins, ordered by task id and map index. Values a
+  task received from its own upstream tasks count like values it set itself.
+* Only propagators enabled by ``OTEL_PROPAGATORS`` (``tracecontext`` and ``baggage`` by default) are used, and
+  only fields that are printable ASCII are propagated.
+* Context that would make a task's carrier larger than 8192 bytes is ignored.
+* The carrier does not cross into tasks or code running outside the task runner process, such as a virtualenv.
+
+.. warning::
+
+    Instrumented libraries add Baggage to outgoing requests, so propagated values may reach third parties.
+    Do not propagate sensitive values.
+
 Enable Https
 -----------------
 

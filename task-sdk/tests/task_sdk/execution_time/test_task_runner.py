@@ -23,6 +23,8 @@ import functools
 import json
 import os
 import signal
+import subprocess
+import sys
 import textwrap
 import time
 from collections.abc import Iterable
@@ -35,7 +37,10 @@ from unittest.mock import call, patch
 import pandas as pd
 import pytest
 import structlog
-from opentelemetry import trace
+from opentelemetry import baggage, propagate, trace
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
+from opentelemetry.propagators.composite import CompositePropagator
+from opentelemetry.propagators.textmap import TextMapPropagator
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -712,6 +717,112 @@ def test_task_span_no_parent_when_no_context_carrier(make_ti_context):
     finished = in_mem_exporter.get_finished_spans()
     assert len(finished) == 1
     assert finished[0].parent is None
+
+
+class VendorPropagator(TextMapPropagator):
+    """Propagator that, like B3, identifies a span with a field of its own."""
+
+    fields = {"x-vendor"}
+
+    def inject(self, carrier, context=None, setter=None): ...
+
+    def extract(self, carrier, context=None, getter=None):
+        span_context = trace.SpanContext(trace_id=1, span_id=int(carrier["x-vendor"]), is_remote=True)
+        return trace.set_span_in_context(trace.NonRecordingSpan(span_context), context)
+
+
+class TestPropagatedContext:
+    PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+    @pytest.fixture
+    def startup_details(self, make_ti_context):
+        ti_context = make_ti_context()
+        ti_context.context_carrier = {
+            "traceparent": self.PARENT,
+            "tracestate": "x=1",
+            "baggage": "k=v",
+            "x-vendor": "99",
+        }
+        return StartupDetails(
+            ti=TaskInstance(
+                id=uuid7(),
+                task_id="my_task",
+                dag_id="test_dag",
+                run_id="test_run",
+                try_number=1,
+                dag_version_id=uuid7(),
+                queue="default",
+                context_carrier={"traceparent": self.PARENT},
+            ),
+            dag_rel_path="",
+            bundle_info=BundleInfo(name="my-bundle", version=None),
+            ti_context=ti_context,
+            start_date=timezone.utcnow(),
+            sentry_integration="",
+        )
+
+    @pytest.fixture(autouse=True)
+    def sdk_tracer(self):
+        test_tracer = TracerProvider().get_tracer("test")
+        with mock.patch("airflow.sdk.execution_time.task_runner.tracer", test_tracer):
+            yield
+
+    def test_context_is_attached_during_task(self, startup_details):
+        with _make_task_span(startup_details) as span:
+            assert baggage.get_baggage("k") == "v"
+            assert span.parent.span_id == 0x00F067AA0BA902B7
+            assert span.get_span_context().trace_state.get("x") == "1"
+
+        assert baggage.get_baggage("k") is None
+
+    def test_other_propagators_do_not_change_parent(self, startup_details):
+        propagator = CompositePropagator([W3CBaggagePropagator(), VendorPropagator()])
+        with mock.patch("opentelemetry.propagate.get_global_textmap", autospec=True, return_value=propagator):
+            with _make_task_span(startup_details) as span:
+                assert baggage.get_baggage("k") == "v"
+                assert span.parent.span_id == 0x00F067AA0BA902B7
+
+    @mock.patch("opentelemetry.propagate.extract", autospec=True, side_effect=ValueError)
+    def test_extraction_failure_does_not_fail_task(self, mock_extract, startup_details):
+        with _make_task_span(startup_details) as span:
+            assert span.parent.span_id == 0x00F067AA0BA902B7
+
+
+def test_invalid_propagators_do_not_break_import():
+    subprocess.run(
+        [sys.executable, "-c", "import airflow.sdk.execution_time.task_runner"],
+        env={**os.environ, "OTEL_PROPAGATORS": "does-not-exist"},
+        check=True,
+    )
+
+
+def test_downstream_context_is_sent_on_success(create_runtime_ti, mock_supervisor_comms):
+    class Op(BaseOperator):
+        def execute(self, context):
+            carrier = context["ti"].downstream_context_carrier
+            propagate.inject(carrier, context=baggage.set_baggage("k", "v"))
+            carrier["invalid"] = None
+
+    ti = create_runtime_ti(task=Op(task_id="op"))
+
+    _, msg, _ = run(ti, ti.get_template_context(), mock.MagicMock())
+
+    assert msg.context_carrier["baggage"] == "k=v"
+    assert "invalid" not in msg.context_carrier
+
+
+@pytest.mark.parametrize("carrier", [None, ["k"]])
+def test_malformed_downstream_context_does_not_fail_task(create_runtime_ti, mock_supervisor_comms, carrier):
+    class Op(BaseOperator):
+        def execute(self, context):
+            context["ti"].downstream_context_carrier = carrier
+
+    ti = create_runtime_ti(task=Op(task_id="op"))
+
+    state, msg, _ = run(ti, ti.get_template_context(), mock.MagicMock())
+
+    assert state == TaskInstanceState.SUCCESS
+    assert msg.context_carrier is None
 
 
 def test_parse_module_in_bundle_root(tmp_path: Path, make_ti_context):

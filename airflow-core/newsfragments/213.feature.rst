@@ -1,0 +1,3 @@
+Link task spans to the spans of their direct upstream tasks and optionally pass OpenTelemetry context downstream.
+
+A task span now carries span links to the task spans of the upstream tasks it depends on, so a trace shows task dependencies and not only the Dag run parent. When the new ``[traces] propagate_task_context`` option is set to ``True``, Baggage and TraceState that a successful task puts in ``ti.downstream_context_carrier`` are passed on to its downstream tasks. The option is disabled by default because instrumented libraries add Baggage to outgoing requests, so propagated values can reach third parties.
