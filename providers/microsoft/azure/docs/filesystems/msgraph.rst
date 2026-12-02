@@ -65,6 +65,26 @@ Connection extra field configuration example:
         "token_endpoint_auth_method": "client_secret_post"
     }
 
+Certificate-based Authentication
+--------------------------------
+
+Organisations that do not allow client secrets can authenticate with a certificate instead.
+Set ``certificate_path`` (path to a PEM file holding the private key and certificate) or
+``certificate_data`` (the PEM contents) on the connection, and put the certificate password,
+if any, in the connection's **Password** field. Certificate authentication takes precedence
+over a client secret.
+
+.. code-block:: json
+
+    {
+        "tenant_id": "your-tenant-id",
+        "drive_id": "b!abc123...",
+        "certificate_path": "/opt/airflow/certs/msgraph.pem"
+    }
+
+Access tokens obtained with the certificate are renewed automatically with the same certificate
+when they expire, so long-running tasks can keep using the same filesystem.
+
 Usage Examples
 --------------
 
