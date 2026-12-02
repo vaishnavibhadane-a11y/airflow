@@ -275,26 +275,32 @@ def test_validate_executor_field():
 
 class TestDagBagBundleTeamName:
     @pytest.mark.parametrize(
-        ("multi_team", "bundle_name", "expected"),
+        ("multi_team", "bundle_name", "expected", "expected_manager_calls"),
         [
-            ("True", "test_bundle", "test_team"),
-            ("False", "test_bundle", None),
-            ("True", None, None),
+            ("True", "test_bundle", "test_team", 1),
+            ("True", "bundle_without_team", None, 1),
+            ("False", "test_bundle", None, 0),
+            ("True", None, None, 0),
         ],
     )
     @patch("airflow.dag_processing.bundles.manager.DagBundlesManager", autospec=True)
-    def test_bundle_team_name(self, mock_manager_class, multi_team, bundle_name, expected):
+    def test_bundle_team_name(
+        self, mock_manager_class, multi_team, bundle_name, expected, expected_manager_calls
+    ):
         mock_manager_class.return_value._bundle_config = {
             "test_bundle": _InternalBundleConfig(
                 bundle_class=LocalDagBundle, kwargs={}, team_name="test_team"
-            )
+            ),
+            "bundle_without_team": _InternalBundleConfig(
+                bundle_class=LocalDagBundle, kwargs={}, team_name=None
+            ),
         }
         dagbag = DagBag(dag_folder=os.devnull, collect_dags=False, bundle_name=bundle_name)
 
         with conf_vars({("core", "multi_team"): multi_team}):
             assert dagbag._bundle_team_name == expected
 
-        assert mock_manager_class.call_count == (1 if expected else 0)
+        assert mock_manager_class.call_count == expected_manager_calls
 
     @conf_vars({("core", "multi_team"): "True"})
     @patch("airflow.dag_processing.bundles.manager.DagBundlesManager", autospec=True)
