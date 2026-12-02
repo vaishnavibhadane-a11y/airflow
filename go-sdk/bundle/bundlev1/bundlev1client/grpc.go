@@ -48,6 +48,20 @@ func ptr[T any](val T) *T {
 	return &val
 }
 
+func extractStringCarrier(carrier *map[string]any) map[string]string {
+	if carrier == nil {
+		return nil
+	}
+
+	stringCarrier := make(map[string]string, len(*carrier))
+	for key, value := range *carrier {
+		if stringValue, ok := value.(string); ok {
+			stringCarrier[key] = stringValue
+		}
+	}
+	return stringCarrier
+}
+
 func (p *BundleGRPCPlugin) GRPCServer(broker *plugin.GRPCBroker, s *grpc.Server) error {
 	return errors.New("bundlev1 only implements gRPC clients")
 }
@@ -90,14 +104,13 @@ func (c *GRPCClient) ExecuteTaskWorkload(
 	workload bundlev1.ExecuteTaskWorkload,
 ) error {
 	tiBuilder := proto.TaskInstance_builder{
-		Id:        proto.UUID_builder{Value: ptr(workload.TI.Id.String())}.Build(),
-		DagId:     &workload.TI.DagId,
-		RunId:     &workload.TI.RunId,
-		TaskId:    &workload.TI.TaskId,
-		Hostname:  workload.TI.Hostname,
-		TryNumber: ptr((int32)(workload.TI.TryNumber)),
-		// TODO: OtelContext support!
-		// OtelContext: map[string]string{},
+		Id:          proto.UUID_builder{Value: ptr(workload.TI.Id.String())}.Build(),
+		DagId:       &workload.TI.DagId,
+		RunId:       &workload.TI.RunId,
+		TaskId:      &workload.TI.TaskId,
+		Hostname:    workload.TI.Hostname,
+		TryNumber:   ptr((int32)(workload.TI.TryNumber)),
+		OtelContext: extractStringCarrier(workload.TI.ContextCarrier),
 	}
 
 	if workload.TI.MapIndex != nil {

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/apache/airflow/go-sdk/pkg/api"
 	"github.com/apache/airflow/go-sdk/pkg/logging"
@@ -66,6 +67,20 @@ type (
 )
 
 var ErrTaskCancelledAfterFailedHeartbeat = errors.New("task cancelled after failed heartbeat")
+
+func extractTraceContext(ctx context.Context, carrier *map[string]any) context.Context {
+	if carrier == nil {
+		return ctx
+	}
+
+	stringCarrier := make(propagation.MapCarrier, len(*carrier))
+	for key, value := range *carrier {
+		if stringValue, ok := value.(string); ok {
+			stringCarrier[key] = stringValue
+		}
+	}
+	return propagation.TraceContext{}.Extract(ctx, stringCarrier)
+}
 
 func NewWithBundle(bundle Bundle, logger *slog.Logger) Worker {
 	return &worker{
@@ -185,7 +200,7 @@ func (w *worker) ExecuteTaskWorkload(ctx context.Context, workload api.ExecuteTa
 
 	// Store the workload in the context so we can get at task id, etc, variables
 	taskContext, cancelTaskCtx := context.WithCancelCause(
-		context.WithValue(ctx, sdkcontext.WorkloadContextKey, workload),
+		context.WithValue(extractTraceContext(ctx, workload.TI.ContextCarrier), sdkcontext.WorkloadContextKey, workload),
 	)
 	defer cancelTaskCtx(context.Canceled)
 
