@@ -28,7 +28,7 @@ from uuid import UUID
 
 from cachetools import LRUCache, TTLCache
 from sqlalchemy import String, select
-from sqlalchemy.orm import Mapped, joinedload, mapped_column, defer
+from sqlalchemy.orm import Mapped, defer, joinedload, mapped_column
 
 from airflow._shared.observability.metrics import stats
 from airflow.configuration import conf
@@ -80,7 +80,7 @@ class DBDagBag:
         # dag_id -> version id last returned by get_latest_version_of_dag(). Lets that lookup
         # predict a cache hit, so it only defers the payload columns when they are unlikely to be
         # needed. Holds one small entry per Dag looked up; a stale value only costs one extra query.
-        self._latest_version_ids: dict[str, UUID | str] = {}
+        self._latest_version_ids: MutableMapping[UUID | str, _CacheEntry] = {}
         self._revalidation_interval = conf.getint("core", "min_serialized_dag_update_interval")
         self._lock: RLock | nullcontext = nullcontext()
 
@@ -236,8 +236,9 @@ class DBDagBag:
                 yield dag
 
     def get_latest_version_of_dag(self, dag_id: str, *, session: Session) -> SerializedDAG | None:
-        """Get the latest version of a dag by its id.
-        
+        """
+        Get the latest version of a dag by its id.
+
         The latest serialized row is always queried so a newly written version is never missed.
         Deserialization is skipped when the cache already holds that row's ``dag_version_id`` with
         the same ``dag_hash``; a hash mismatch means the version was updated in place, so the stale
@@ -309,7 +310,9 @@ class DBDagBag:
             )
         return session.scalar(stmt)
 
+
 _SERDAG_PAYLOAD_COLUMNS = ("_data", "_data_compressed")
+
 
 class CachedDBDagBag(DBDagBag):
     """Retrieve Dags through a configurable, thread-safe cache that emits component metrics."""
@@ -338,8 +341,10 @@ class CachedDBDagBag(DBDagBag):
 
         if cache_ttl > 0:
             self._dags = TTLCache(maxsize=cache_size or math.inf, ttl=cache_ttl)
+            self._latest_version_ids = TTLCache(maxsize=cache_size or math.inf, ttl=cache_ttl)
         elif cache_size > 0:
             self._dags = LRUCache(maxsize=cache_size)
+            self._latest_version_ids = LRUCache(maxsize=cache_size)
 
         # Configured caches are shared across component threads. cachetools caches need this for
         # linked-list mutations, and the unbounded dict needs it for the double-checked load path.

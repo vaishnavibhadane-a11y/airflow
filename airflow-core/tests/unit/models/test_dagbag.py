@@ -20,7 +20,7 @@ import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import time_machine
@@ -266,6 +266,7 @@ class TestDBDagBag:
         db.clear_db_serialized_dags()
         db.clear_db_dag_bundles()
 
+
 def _mock_latest_serdag(version_id: str = "v1", dag_hash: str = "hash1"):
     """Build a mock SerializedDagModel whose ``dag`` property counts deserializations."""
     serdag = MagicMock(spec=SerializedDagModel)
@@ -275,6 +276,7 @@ def _mock_latest_serdag(version_id: str = "v1", dag_hash: str = "hash1"):
     dag_property = PropertyMock(side_effect=lambda: MagicMock(spec=SerializedDAG))
     type(serdag).dag = dag_property
     return serdag, dag_property
+
 
 class TestGetLatestVersionOfDag:
     """Cache behaviour of DBDagBag.get_latest_version_of_dag."""
@@ -328,7 +330,7 @@ class TestGetLatestVersionOfDag:
         v1, v1_property = _mock_latest_serdag(version_id="v1")
         v2, v2_property = _mock_latest_serdag(version_id="v2", dag_hash="hash2")
 
-        with patch(LATEST_SERDAG_GET, side_effect=[v1,v2]):
+        with patch(LATEST_SERDAG_GET, side_effect=[v1, v2]):
             dag_v1 = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
             dag_v2 = self.dag_bag.get_latest_version_of_dag("dag", session=self.session)
 
@@ -406,6 +408,39 @@ class TestGetLatestVersionOfDag:
         self.dag_bag.clear_cache()
 
         assert self.dag_bag._latest_version_ids == {}
+
+    @pytest.mark.parametrize(
+        ("cache_size", "cache_ttl", "expected_type", "expected_maxsize"),
+        [
+            pytest.param(10, 0, LRUCache, 10, id="size_only_lru"),
+            pytest.param(10, 60, TTLCache, 10, id="size_and_ttl_bounded_ttl"),
+            pytest.param(0, 60, TTLCache, math.inf, id="ttl_only_uncapped"),
+            pytest.param(0, 0, dict, None, id="no_eviction"),
+        ],
+    )
+    def test_latest_version_ids_bounded_like_dag_cache(
+        self, cache_size, cache_ttl, expected_type, expected_maxsize
+    ):
+        """The hit-prediction map must never outgrow or outlive the Dag Cache it predicts for."""
+        dag_bag = _stub_dag_bag(cache_size=cache_size, cache_ttl=cache_ttl)
+
+        assert type(dag_bag._latest_version_ids) is type(dag_bag._dags)
+        assert isinstance(dag_bag._latest_version_ids, expected_type)
+        if expected_maxsize is not None:
+            assert dag_bag._latest_version_ids.maxsize == dag_bag._dags.maxsize == expected_maxsize
+        if cache_ttl:
+            assert dag_bag._latest_version_ids.ttl == dag_bag._dags.ttl == cache_ttl
+
+    def test_latest_version_ids_evicts_beyond_cache_size(self):
+        dag_bag = _stub_dag_bag(cache_size=2)
+
+        for i in range(3):
+            serdag, _ = _mock_latest_serdag(version_id=f"v{i}", dag_hash=f"h{i}")
+            with patch(LATEST_SERDAG_GET, return_value=serdag):
+                dag_bag.get_latest_version_of_dag(f"dag{i}", session=self.session)
+
+        assert len(dag_bag._latest_version_ids) == 2
+        assert "dag0" not in dag_bag._latest_version_ids
 
     @patch("airflow.models.dagbag.stats")
     def test_emits_miss_then_hit_metrics(self, mock_stats):
@@ -560,6 +595,7 @@ class TestGetLatestVersionOfDag:
         db.clear_db_dags()
         db.clear_db_serialized_dags()
         db.clear_db_dag_bundles()
+
 
 class TestDBDagBagCache:
     """Tests for plain and configured DBDagBag caching behavior."""
