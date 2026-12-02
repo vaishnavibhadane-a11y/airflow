@@ -43,7 +43,9 @@ from sqlalchemy import (
     delete,
     exists,
     func,
+    insert,
     inspect,
+    literal,
     or_,
     select,
     text,
@@ -86,6 +88,7 @@ from airflow.models.asset import (
     TaskInletAssetReference,
     TaskOutletAssetReference,
     alias_association_table,
+    association_table,
 )
 from airflow.models.asset_state_store import AssetStateStoreModel
 from airflow.models.backfill import Backfill, BackfillDagRun
@@ -137,6 +140,7 @@ if TYPE_CHECKING:
     from types import FrameType
 
     from pendulum.datetime import DateTime
+    from sqlalchemy import Select
     from sqlalchemy.engine import CursorResult
     from sqlalchemy.orm import Session
     from sqlalchemy.orm.interfaces import LoaderOption
@@ -181,6 +185,23 @@ deployment, so eviction costs a re-fetch only where that working set is genuinel
 # Internal constant rather than a user setting — this is a performance
 # safety bound, not a behavioural knob operators need to tune.
 MAX_PARTITION_DAG_RUNS_PER_LOOP = 500
+
+
+def _associate_asset_events_with_dag_run(
+    *, dag_run: DagRun, asset_event_ids_select: Select[int], session: Session
+) -> int:
+    """Associate selected asset events with a Dag run without loading them, returning the row count."""
+    selected_event_ids = asset_event_ids_select.subquery()
+    result = session.execute(
+        insert(association_table).from_select(
+            ["dag_run_id", "event_id"], select(literal(dag_run.id), selected_event_ids.c.event_id)
+        ),
+        # PostgreSQL can report -1 for the INSERT unless SQLAlchemy preserves the row count.
+        execution_options={"preserve_rowcount": True},
+    )
+    # The Core insert bypasses the ORM relationship, which may already be loaded.
+    session.expire(dag_run, ["consumed_asset_events"])
+    return cast("CursorResult", result).rowcount
 
 
 def _eager_load_dag_run_for_validation() -> tuple[LoaderOption, LoaderOption]:
@@ -2459,13 +2480,16 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 creating_job_id=self.job.id,
                 session=session,
             )
-            asset_events = session.scalars(
-                select(AssetEvent).where(
+            _associate_asset_events_with_dag_run(
+                dag_run=dag_run,
+                asset_event_ids_select=select(AssetEvent.id.label("event_id"))
+                .where(
                     PartitionedAssetKeyLog.asset_partition_dag_run_id == apdr.id,
                     PartitionedAssetKeyLog.asset_event_id == AssetEvent.id,
                 )
+                .distinct(),
+                session=session,
             )
-            dag_run.consumed_asset_events.extend(asset_events)
             session.flush()
             apdr.created_dag_run_id = dag_run.id
             session.flush()
@@ -2733,28 +2757,25 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 )
             event_window_floor.append(date.min)
 
-            asset_events = list(
-                session.scalars(
-                    select(AssetEvent)
-                    .where(
-                        or_(
-                            AssetEvent.asset_id.in_(
-                                select(DagScheduleAssetReference.asset_id).where(
-                                    DagScheduleAssetReference.dag_id == dag.dag_id
-                                )
-                            ),
-                            AssetEvent.source_aliases.any(
-                                AssetAliasModel.scheduled_dags.any(
-                                    DagScheduleAssetAliasReference.dag_id == dag.dag_id
-                                )
-                            ),
-                        ),
-                        AssetEvent.timestamp <= triggered_date,
-                        AssetEvent.timestamp > func.coalesce(*event_window_floor),
-                    )
-                    .order_by(AssetEvent.timestamp.asc(), AssetEvent.id.asc())
-                )
+            asset_event_ids = select(AssetEvent.id.label("event_id")).where(
+                or_(
+                    AssetEvent.asset_id.in_(
+                        select(DagScheduleAssetReference.asset_id).where(
+                            DagScheduleAssetReference.dag_id == dag.dag_id
+                        )
+                    ),
+                    AssetEvent.source_aliases.any(
+                        AssetAliasModel.scheduled_dags.any(
+                            DagScheduleAssetAliasReference.dag_id == dag.dag_id
+                        )
+                    ),
+                ),
+                AssetEvent.timestamp <= triggered_date,
+                AssetEvent.timestamp > func.coalesce(*event_window_floor),
             )
+            # Bound the later insert to the event IDs visible before Dag run creation.
+            selected_events = asset_event_ids.subquery()
+            max_event_id = session.scalar(select(func.max(selected_events.c.event_id)))
 
             dag_run = dag.create_dagrun(
                 run_id=DagRun.generate_run_id(
@@ -2775,12 +2796,20 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 else None
             )
             stats.incr("asset.triggered_dagruns", tags=prune_dict({"team_name": team_name}))
-            dag_run.consumed_asset_events.extend(asset_events)
+            consumed = 0
+            if max_event_id is not None:
+                consumed = _associate_asset_events_with_dag_run(
+                    dag_run=dag_run,
+                    asset_event_ids_select=asset_event_ids.where(AssetEvent.id <= max_event_id).order_by(
+                        AssetEvent.timestamp.asc(), AssetEvent.id.asc()
+                    ),
+                    session=session,
+                )
             self.log.info(
                 "Created asset-triggered DagRun for '%s': run_id=%s, consumed %d asset events",
                 dag.dag_id,
                 dag_run.run_id,
-                len(asset_events),
+                consumed,
             )
 
             # Delete only consumed ADRQ rows to avoid dropping newly queued events
