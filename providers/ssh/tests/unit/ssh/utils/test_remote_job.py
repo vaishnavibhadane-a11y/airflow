@@ -39,7 +39,6 @@ from airflow.providers.ssh.utils.remote_job import (
     generate_job_id,
 )
 
-
 # PowerShell ends a single-quoted string at any of these; a doubled one stands for itself.
 _PS_QUOTES = "'\u2018\u2019\u201a\u201b"
 
@@ -203,7 +202,7 @@ class TestBuildWindowsWrapperCommand:
         script = _decode(build_windows_wrapper_command("hostname", paths))
 
         assert "-File" not in script
-        assert "[scriptblock]::Create([IO.File]::ReadAllText(" in script
+        assert "; . ([scriptblock]::Create([IO.File]::ReadAllText(" in script
 
     def test_log_stays_readable_and_gets_every_stream(self):
         """Add-Content locks the log until the command ends, and 2>&1 alone drops Write-Host."""
@@ -402,8 +401,16 @@ class TestWindowsPathQuoting:
                 paths.job_dir,
             ),
             "kill": lambda: (build_windows_kill_command(paths.pid_file), "$path = ", paths.pid_file),
-            "log_tail": lambda: (build_windows_log_tail_command(paths.log_file, 0, 64), "$path = ", paths.log_file),
-            "file_size": lambda: (build_windows_file_size_command(paths.log_file), "$path = ", paths.log_file),
+            "log_tail": lambda: (
+                build_windows_log_tail_command(paths.log_file, 0, 64),
+                "$path = ",
+                paths.log_file,
+            ),
+            "file_size": lambda: (
+                build_windows_file_size_command(paths.log_file),
+                "$path = ",
+                paths.log_file,
+            ),
             "completion": lambda: (
                 build_windows_completion_check_command(paths.exit_code_file),
                 "$path = ",
@@ -460,7 +467,7 @@ class TestWindowsPathQuoting:
         head, tail = script.split("$launch = ", 1)[1].split("\n", 1)[0].split(" + $q + ")
         launch = _read_ps_single_quoted(head)[0] + q + _read_ps_single_quoted(tail)[0]
         assert _read_ps_single_quoted(launch.split("$b=", 1)[1])[0] == resolved
-        assert launch.endswith('ReadAllText($b + \'\\job.ps1\')))"')
+        assert launch.endswith("ReadAllText($b + '\\job.ps1')))\"")
 
     @pytest.mark.parametrize("builder", BUILDERS)
     def test_paths_are_never_globbed(self, builder):

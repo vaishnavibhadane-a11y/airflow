@@ -50,7 +50,7 @@ def _ps_path(path: str) -> str:
     ``-LiteralPath``, since ``-Path`` would read ``[`` and ``` `` as wildcards.
     """
     if match := _PS_ENV_PREFIX.match(path):
-        return f"($env:{match.group(1)} + {_ps_quote(path[match.end():])})"
+        return f"($env:{match.group(1)} + {_ps_quote(path[match.end() :])})"
     return _ps_quote(path)
 
 
@@ -316,7 +316,7 @@ New-Item -ItemType Directory -Force -Path $d | Out-Null
 {child_script}'@ | Set-Content -LiteralPath "$d{sep}job.ps1" -Encoding UTF8
 New-Item -ItemType File -Force -Path "$d{sep}stdout.log" | Out-Null
 $q = "'" + ($d -replace "{_PS_SINGLE_QUOTES.pattern}", '$1$1') + "'"
-$launch = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$b=' + $q + '; ([scriptblock]::Create([IO.File]::ReadAllText($b + ''{sep}job.ps1'')))"'
+$launch = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$b=' + $q + '; . ([scriptblock]::Create([IO.File]::ReadAllText($b + ''{sep}job.ps1'')))"'
 $p = ([wmiclass]'Win32_Process').Create($launch, $PWD.ProviderPath, $null)
 if ($p.ReturnValue -ne 0) {{
   [Console]::Error.WriteLine("Win32_Process.Create failed with return value $($p.ReturnValue)")
