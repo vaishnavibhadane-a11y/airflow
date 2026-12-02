@@ -433,6 +433,12 @@ ARG_BACKFILL_DRY_RUN = Arg(
     help="Perform a dry run",
     action="store_true",
 )
+ARG_BACKFILL_TASK_IDS = Arg(
+    ("--task-ids",),
+    help="Optional comma-separated list of task IDs to backfill.",
+    type=str,
+    default=None,
+)
 ARG_BACKFILL_REPROCESS_BEHAVIOR = Arg(
     ("--reprocess-behavior",),
     help=(
@@ -1225,6 +1231,7 @@ BACKFILL_COMMANDS = (
             ARG_BACKFILL_REPROCESS_BEHAVIOR,
             ARG_BACKFILL_RUN_ON_LATEST_VERSION,
             ARG_BACKFILL_DRY_RUN,
+            ARG_BACKFILL_TASK_IDS,
         ),
     ),
 )

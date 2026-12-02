@@ -1527,3 +1527,157 @@ def test_handle_clear_run_preserves_partition_key(dag_maker, session):
     )
     assert bdr is not None
     assert bdr.partition_key == partition_key
+
+
+def test_subset_backfill_skips_unselected_tasks(dag_maker, session):
+    """DagRun.verify_integrity marks tasks outside Backfill.task_ids as SKIPPED."""
+    from airflow.models.backfill import _create_backfill
+    from airflow.utils.state import TaskInstanceState
+
+    with dag_maker(schedule="@daily", serialized=True) as dag:
+        t1 = PythonOperator(task_id="upstream_sensor", python_callable=print)
+        t2 = PythonOperator(task_id="extract_dataset", python_callable=print)
+        t3 = PythonOperator(task_id="build_report", python_callable=print)
+        t1 >> t2 >> t3
+
+    from_date = timezone.parse("2026-01-05")
+    backfill = _create_backfill(
+        dag_id=dag.dag_id,
+        from_date=from_date,
+        to_date=from_date,
+        max_active_runs=1,
+        reverse=False,
+        dag_run_conf=None,
+        triggering_user_name="pytest",
+        task_ids=["extract_dataset", "build_report"],
+    )
+    assert backfill.task_ids == ["extract_dataset", "build_report"]
+
+    dr = session.scalar(select(DagRun).where(DagRun.backfill_id == backfill.id))
+    assert dr is not None
+    dr.dag = dag_maker.serialized_dag
+    dr.verify_integrity(dag_version_id=dr.created_dag_version_id, session=session)
+    session.flush()
+
+    states = {ti.task_id: ti.state for ti in dr.get_task_instances(session=session)}
+    assert states["upstream_sensor"] == TaskInstanceState.SKIPPED
+    assert states["extract_dataset"] is None
+    assert states["build_report"] is None
+
+
+def test_subset_backfill_rejects_empty_or_unknown_task_ids(dag_maker):
+    """_create_backfill raises InvalidBackfillTaskIds for empty or unknown task_ids."""
+    from airflow.models.backfill import InvalidBackfillTaskIds, _create_backfill
+
+    with dag_maker(schedule="@daily", serialized=True) as dag:
+        PythonOperator(task_id="valid_task", python_callable=print)
+
+    from_date = timezone.parse("2026-01-05")
+    for bad_task_ids in ([], ["missing_task"]):
+        with pytest.raises(InvalidBackfillTaskIds):
+            _create_backfill(
+                dag_id=dag.dag_id,
+                from_date=from_date,
+                to_date=from_date,
+                max_active_runs=1,
+                reverse=False,
+                dag_run_conf=None,
+                triggering_user_name="pytest",
+                task_ids=bad_task_ids,
+            )
+
+
+def test_subset_backfill_scopes_depends_on_past_validation(dag_maker, session):
+    """Reverse backfill succeeds when depends_on_past=True task is outside task_ids."""
+    from airflow.models.backfill import InvalidBackfillDirection, _create_backfill
+
+    with dag_maker(schedule="@daily", serialized=True) as dag:
+        t1 = PythonOperator(task_id="past_dep_task", python_callable=print, depends_on_past=True)
+        t2 = PythonOperator(task_id="independent_task", python_callable=print, depends_on_past=False)
+        t1 >> t2
+
+    from_date = timezone.parse("2026-01-05")
+    backfill = _create_backfill(
+        dag_id=dag.dag_id,
+        from_date=from_date,
+        to_date=from_date,
+        max_active_runs=1,
+        reverse=True,
+        dag_run_conf=None,
+        triggering_user_name="pytest",
+        task_ids=["independent_task"],
+    )
+    assert backfill.task_ids == ["independent_task"]
+    from sqlalchemy import update
+
+    from airflow.models.backfill import Backfill
+
+    session.execute(update(Backfill).where(Backfill.id == backfill.id).values(completed_at=timezone.utcnow()))
+    session.commit()
+
+    with pytest.raises(InvalidBackfillDirection):
+        _create_backfill(
+            dag_id=dag.dag_id,
+            from_date=from_date,
+            to_date=from_date,
+            max_active_runs=1,
+            reverse=True,
+            dag_run_conf=None,
+            triggering_user_name="pytest",
+            task_ids=["past_dep_task", "independent_task"],
+        )
+
+
+def test_partitioned_subset_backfill_reprocess_completed(dag_maker, session):
+    """Partitioned subset backfill with reprocess_behavior=COMPLETED creates a new run and skips unselected tasks."""
+    with dag_maker(
+        schedule=CronPartitionTimetable("0 0 * * *", timezone="Asia/Taipei"), serialized=True
+    ) as dag:
+        t1 = PythonOperator(task_id="op1", python_callable=print)
+        t2 = PythonOperator(task_id="op2", python_callable=print)
+        t1 >> t2
+
+    info = next(
+        i
+        for i in dag.iter_dagrun_infos_between(
+            pendulum.datetime(2026, 2, 18, tz="Asia/Taipei"),
+            pendulum.datetime(2026, 2, 18, tz="Asia/Taipei"),
+        )
+    )
+
+    # Seed a prior completed run for the same partition
+    prior_dr = dag_maker.create_dagrun(
+        run_id="scheduled__2026-02-18",
+        logical_date=None,
+        run_type="scheduled",
+        state=DagRunState.SUCCESS,
+        partition_key=info.partition_key,
+        partition_date=info.partition_date,
+        session=session,
+    )
+    for ti in prior_dr.get_task_instances(session=session):
+        ti.state = TaskInstanceState.SUCCESS
+    session.commit()
+
+    backfill = _create_backfill(
+        dag_id=dag.dag_id,
+        from_date=pendulum.datetime(2026, 2, 18, tz="Asia/Taipei"),
+        to_date=pendulum.datetime(2026, 2, 18, tz="Asia/Taipei"),
+        max_active_runs=1,
+        reverse=False,
+        triggering_user_name="pytest",
+        dag_run_conf={},
+        reprocess_behavior=ReprocessBehavior.COMPLETED,
+        task_ids=["op1"],
+    )
+    assert backfill.task_ids == ["op1"]
+
+    backfill_dr = session.scalar(select(DagRun).where(DagRun.backfill_id == backfill.id))
+    assert backfill_dr is not None
+    backfill_dr.dag = dag_maker.serialized_dag
+    backfill_dr.verify_integrity(dag_version_id=backfill_dr.created_dag_version_id, session=session)
+    session.flush()
+
+    states = {ti.task_id: ti.state for ti in backfill_dr.get_task_instances(session=session)}
+    assert states["op1"] is None
+    assert states["op2"] == TaskInstanceState.SKIPPED

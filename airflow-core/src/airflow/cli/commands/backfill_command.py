@@ -27,7 +27,13 @@ from airflow import settings
 from airflow.api_fastapi.common.dagbag import resolve_run_on_latest_version
 from airflow.cli.simple_table import AirflowConsole
 from airflow.exceptions import AirflowConfigException
-from airflow.models.backfill import NoBackfillRunsToCreate, ReprocessBehavior, _create_backfill, _do_dry_run
+from airflow.models.backfill import (
+    InvalidBackfillTaskIds,
+    NoBackfillRunsToCreate,
+    ReprocessBehavior,
+    _create_backfill,
+    _do_dry_run,
+)
 from airflow.utils import cli as cli_utils
 from airflow.utils.cli import sigint_handler
 from airflow.utils.platform import getuser
@@ -57,6 +63,10 @@ def create_backfill(args) -> None:
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in --dag-run-conf: {e}")
 
+    task_ids = (
+        [t.strip() for t in args.task_ids.split(",") if t.strip()] if args.task_ids is not None else None
+    )
+
     with create_session() as session:
         resolved_run_on_latest = resolve_run_on_latest_version(
             args.run_on_latest_version,
@@ -77,20 +87,27 @@ def create_backfill(args) -> None:
             dag_run_conf=dag_run_conf,
             reprocess_behavior=reprocess_behavior,
             run_on_latest_version=resolved_run_on_latest,
+            task_ids=task_ids,
         )
         for k, v in params.items():
             console.print(f"    - {k} = {v}")
-        with create_session() as session:
-            infos = _do_dry_run(
-                dag_id=args.dag_id,
-                from_date=args.from_date,
-                to_date=args.to_date,
-                reverse=args.run_backwards,
-                reprocess_behavior=reprocess_behavior or ReprocessBehavior.NONE,
-                dag_run_conf=dag_run_conf,
-                session=session,
-            )
+        try:
+            with create_session() as session:
+                infos = _do_dry_run(
+                    dag_id=args.dag_id,
+                    from_date=args.from_date,
+                    to_date=args.to_date,
+                    reverse=args.run_backwards,
+                    reprocess_behavior=reprocess_behavior or ReprocessBehavior.NONE,
+                    dag_run_conf=dag_run_conf,
+                    task_ids=task_ids,
+                    session=session,
+                )
+        except (NoBackfillRunsToCreate, InvalidBackfillTaskIds) as e:
+            console.print(f"[red]{e}[/red]")
+            raise SystemExit(1)
         console.print("Runs to be attempted:")
+
         rows = [
             dict(logical_date=d.logical_date, partition_key=d.partition_key, partition_date=d.partition_date)
             for d in infos
@@ -116,7 +133,8 @@ def create_backfill(args) -> None:
             triggering_user_name=user,
             reprocess_behavior=reprocess_behavior,
             run_on_latest_version=resolved_run_on_latest,
+            task_ids=task_ids,
         )
-    except NoBackfillRunsToCreate as e:
+    except (NoBackfillRunsToCreate, InvalidBackfillTaskIds) as e:
         console.print(f"[yellow]Warning:[/yellow] {e}")
         raise SystemExit(1)

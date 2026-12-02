@@ -18,7 +18,18 @@ from __future__ import annotations
 
 import pytest
 
-from airflow.sdk.exceptions import NodeNotFound, TaskNotFound
+from airflow.sdk._shared.module_loading import import_string
+from airflow.sdk.exceptions import AirflowResultException, NodeNotFound, TaskNotFound
+
+
+def test_airflow_result_exception_serialization_preserves_value():
+    value = {"invalid_rows": [2, 7]}
+    class_path, args, kwargs = AirflowResultException(value).serialize()
+
+    restored = import_string(class_path)(*args, **kwargs)
+
+    assert type(restored) is AirflowResultException
+    assert restored.value == value
 
 
 def test_node_not_found_is_subclass_of_task_not_found():

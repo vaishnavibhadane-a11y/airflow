@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 
 from airflow._shared.module_loading.file_discovery import find_path_from_directory
 from airflow.configuration import conf
+from airflow.exceptions import AirflowConfigException
 from airflow.utils.file import might_contain_dag
 
 if TYPE_CHECKING:
@@ -187,6 +188,25 @@ class DagImporterRegistry:
 
         self.register(PythonDagImporter())
 
+        # Language-SDK importers: Dags defined natively in Go (executable bundles) or
+        # Java (JARs), read from build-time metadata. Off by default.
+        try:
+            lang_sdk_enabled = conf.getboolean("dag_processor", "enable_lang_sdk_importers", fallback=False)
+        except AirflowConfigException:
+            log.exception(
+                "Invalid value for [dag_processor] enable_lang_sdk_importers; "
+                "language-SDK importers stay disabled. Use True or False."
+            )
+            lang_sdk_enabled = False
+        if lang_sdk_enabled:
+            from airflow.dag_processing.importers.lang_sdk_importer import (
+                ExecutableBundleImporter,
+                JavaJarImporter,
+            )
+
+            self.register(ExecutableBundleImporter())
+            self.register(JavaJarImporter())
+
     def register(self, importer: AbstractDagImporter) -> None:
         """
         Register an importer for its supported extensions.
@@ -213,7 +233,10 @@ class DagImporterRegistry:
 
     def can_handle(self, file_path: str | Path) -> bool:
         """Check if any registered importer can handle this file."""
-        return self.get_importer(file_path) is not None
+        importer = self.get_importer(file_path)
+        # Ask the importer too: an extension can be shared by files that are not Dags
+        # (e.g. "" for executable bundles and for README/LICENSE files).
+        return importer is not None and importer.can_handle(file_path)
 
     def supported_extensions(self) -> list[str]:
         """Return all registered file extensions."""

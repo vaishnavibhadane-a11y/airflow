@@ -139,6 +139,16 @@ class TriggerRuleDep(BaseTIDep):
             assert task
 
         @functools.lru_cache
+        def _get_backfill_task_ids() -> frozenset[str] | None:
+            dag_run = ti.get_dagrun(session=session)
+            if dag_run is None or dag_run.backfill_id is None:
+                return None
+            from airflow.models.backfill import Backfill
+
+            selected = session.scalar(select(Backfill.task_ids).where(Backfill.id == dag_run.backfill_id))
+            return frozenset(selected) if selected is not None else None
+
+        @functools.lru_cache
         def _get_expanded_ti_count() -> int:
             """
             Get how many tis the current task is supposed to be expanded into.
@@ -360,7 +370,19 @@ class TriggerRuleDep(BaseTIDep):
 
         def _evaluate_direct_relatives() -> Iterator[TIDepStatus]:
             """Evaluate whether ``ti``'s trigger rule in direct relatives was met."""
-            upstream_tasks = {t.task_id: t for t in task.upstream_list}
+            backfill_task_ids = _get_backfill_task_ids()
+            if backfill_task_ids is not None:
+                upstream_tasks = {t.task_id: t for t in task.upstream_list if t.task_id in backfill_task_ids}
+                relevant_upstream_ids = {tid for tid in task.upstream_task_ids if tid in backfill_task_ids}
+                if not relevant_upstream_ids:
+                    yield self._passing_status(
+                        reason="The task instance did not have any upstream tasks in the backfill subset."
+                    )
+                    return
+            else:
+                upstream_tasks = {t.task_id: t for t in task.upstream_list}
+                relevant_upstream_ids = task.upstream_task_ids
+
             trigger_rule = task.trigger_rule
             trigger_rule_str = getattr(trigger_rule, "value", trigger_rule)
 
@@ -369,8 +391,11 @@ class TriggerRuleDep(BaseTIDep):
                 for finished_ti in dep_context.ensure_finished_tis(
                     ti.get_dagrun(session=session), session=session
                 )
-                if _is_relevant_upstream(upstream=finished_ti, relevant_ids=task.upstream_task_ids)
+                if _is_relevant_upstream(
+                    upstream=finished_ti, relevant_ids=relevant_upstream_ids
+                )  # <-- UPDATED
             )
+
             upstream_states = _UpstreamTIStates.calculate(finished_upstream_tis)
 
             success = upstream_states.success

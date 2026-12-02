@@ -20,6 +20,8 @@ import pickle
 import random
 import re
 import string
+import time
+import warnings
 from unittest import mock
 from unittest.mock import patch
 
@@ -1213,12 +1215,20 @@ class TestKubernetesJobOperator:
 
     @pytest.mark.parametrize("retries", [3, 0])
     @pytest.mark.parametrize("parallelism", [1, 2])
+    @patch(JOB_OPERATORS_PATH.format("time"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
     def test_get_pods(
-        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, parallelism, retries
+        self,
+        mock_client,
+        mock_build_find_pod_label_selector,
+        mock_log_matching_pod,
+        mock_time,
+        parallelism,
+        retries,
     ):
+        mock_time.monotonic.return_value = 0.0
         mock_context = mock.MagicMock()
         mock_build_find_pod_label_selector.return_value = {
             "dag_id": "fakedag",
@@ -1237,9 +1247,7 @@ class TestKubernetesJobOperator:
         side_effects.append(k8s.V1PodList(items=return_value))
         mock_client.return_value.list_namespaced_pod.side_effect = side_effects
 
-        op = KubernetesJobOperator(
-            task_id="faketask", parallelism=parallelism, discover_pods_retry_number=retries
-        )
+        op = KubernetesJobOperator(task_id="faketask", parallelism=parallelism)
 
         result = op.get_pods(mock.MagicMock(), mock_context)
 
@@ -1249,12 +1257,19 @@ class TestKubernetesJobOperator:
             mock_log_matching_pod.assert_any_call(pod=pod, context=mock_context)
 
     @pytest.mark.parametrize("successful_try", [3, 1, 0])
+    @patch(JOB_OPERATORS_PATH.format("time"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
     @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
     def test_get_pods_retry(
-        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, successful_try
+        self,
+        mock_client,
+        mock_build_find_pod_label_selector,
+        mock_log_matching_pod,
+        mock_time,
+        successful_try,
     ):
+        mock_time.monotonic.return_value = 0.0
         retries = 3
         mock_context = mock.MagicMock()
         mock_build_find_pod_label_selector.return_value = {
@@ -1275,12 +1290,200 @@ class TestKubernetesJobOperator:
             side_effects.append(k8s.V1PodList(items=items))
         mock_client.return_value.list_namespaced_pod.side_effect = side_effects
 
-        op = KubernetesJobOperator(task_id="faketask", parallelism=1, discover_pods_retry_number=retries)
+        op = KubernetesJobOperator(task_id="faketask", parallelism=1)
 
         result = op.get_pods(mock.MagicMock(), mock_context)
 
         assert result == return_value
         assert mock_client.return_value.list_namespaced_pod.call_count == successful_try + 1
+
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_waits_for_slow_pod_creation(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod
+    ):
+
+        mock_context = mock.MagicMock()
+        mock_build_find_pod_label_selector.return_value = {
+            "dag_id": "fakedag",
+            "task_id": "faketask",
+            "run_id": "fakerun",
+            "kubernetes_pod_operator": "True",
+        }
+
+        mock_pod_1 = mock.MagicMock()
+        start = time.monotonic()
+
+        def slow_list_namespaced_pod(**kwargs):
+            if time.monotonic() - start < 0.5:
+                return k8s.V1PodList(items=[])
+            return k8s.V1PodList(items=[mock_pod_1])
+
+        mock_client.return_value.list_namespaced_pod.side_effect = slow_list_namespaced_pod
+
+        op = KubernetesJobOperator(task_id="faketask", parallelism=1)
+
+        result = op.get_pods(mock.MagicMock(), mock_context)
+
+        assert result == [mock_pod_1]
+
+    @patch(JOB_OPERATORS_PATH.format("time"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_raises_after_deadline(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
+    ):
+        clock = {"now": 0.0}
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            clock["now"] += seconds
+
+        mock_time.monotonic.side_effect = fake_monotonic
+        mock_time.sleep.side_effect = fake_sleep
+        mock_build_find_pod_label_selector.return_value = {
+            "dag_id": "fakedag",
+            "task_id": "faketask",
+        }
+        mock_client.return_value.list_namespaced_pod.return_value = k8s.V1PodList(items=[])
+
+        op = KubernetesJobOperator(
+            task_id="faketask",
+            parallelism=1,
+            schedule_timeout_seconds=12,
+            startup_check_interval_seconds=5,
+        )
+
+        op.job = k8s.V1Job(metadata=k8s.V1ObjectMeta(name="fakejob", namespace="default"))
+
+        with pytest.raises(AirflowException, match="fakejob"):
+            op.get_pods(mock.MagicMock(), mock.MagicMock())
+
+        assert [call.args[0] for call in mock_time.sleep.call_args_list] == [5, 5, 2]
+        assert mock_client.return_value.list_namespaced_pod.call_count == 4
+
+    @patch(JOB_OPERATORS_PATH.format("time"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_returns_partial_pods_at_deadline(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
+    ):
+        clock = {"now": 0.0}
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            clock["now"] += seconds
+
+        mock_time.monotonic.side_effect = fake_monotonic
+        mock_time.sleep.side_effect = fake_sleep
+        mock_build_find_pod_label_selector.return_value = {
+            "dag_id": "fakedag",
+            "task_id": "faketask",
+        }
+        mock_pod_1 = k8s.V1Pod(metadata=k8s.V1ObjectMeta(name="pod-1", namespace="default"))
+        mock_client.return_value.list_namespaced_pod.return_value = k8s.V1PodList(items=[mock_pod_1])
+
+        op = KubernetesJobOperator(
+            task_id="faketask",
+            parallelism=2,
+            schedule_timeout_seconds=12,
+            startup_check_interval_seconds=5,
+        )
+
+        op.job = k8s.V1Job(metadata=k8s.V1ObjectMeta(name="fakejob", namespace="default"))
+
+        pods = op.get_pods(mock.MagicMock(), mock.MagicMock())
+
+        assert pods == [mock_pod_1]
+        assert [call.args[0] for call in mock_time.sleep.call_args_list] == [5, 5, 2]
+        assert mock_client.return_value.list_namespaced_pod.call_count == 4
+
+    @patch(JOB_OPERATORS_PATH.format("time"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_returns_without_sleeping_when_pod_exists(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
+    ):
+        mock_time.monotonic.return_value = 0.0
+        mock_build_find_pod_label_selector.return_value = {"dag_id": "fakedag", "task_id": "faketask"}
+        mock_pod_1 = mock.MagicMock()
+        mock_client.return_value.list_namespaced_pod.return_value = k8s.V1PodList(items=[mock_pod_1])
+
+        op = KubernetesJobOperator(task_id="faketask", parallelism=1)
+
+        result = op.get_pods(mock.MagicMock(), mock.MagicMock())
+
+        assert result == [mock_pod_1]
+        assert mock_client.return_value.list_namespaced_pod.call_count == 1
+        mock_time.sleep.assert_not_called()
+
+    @patch(JOB_OPERATORS_PATH.format("time"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_waits_until_pod_appears(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
+    ):
+        mock_time.monotonic.return_value = 0.0
+        mock_build_find_pod_label_selector.return_value = {"dag_id": "fakedag", "task_id": "faketask"}
+        mock_pod_1 = mock.MagicMock()
+        mock_client.return_value.list_namespaced_pod.side_effect = [
+            k8s.V1PodList(items=[]),
+            k8s.V1PodList(items=[]),
+            k8s.V1PodList(items=[mock_pod_1]),
+        ]
+
+        op = KubernetesJobOperator(
+            task_id="faketask",
+            parallelism=1,
+            startup_check_interval_seconds=5,
+        )
+
+        result = op.get_pods(mock.MagicMock(), mock.MagicMock())
+
+        assert result == [mock_pod_1]
+        assert [call.args[0] for call in mock_time.sleep.call_args_list] == [5, 5]
+        assert mock_client.return_value.list_namespaced_pod.call_count == 3
+
+    @patch(JOB_OPERATORS_PATH.format("time"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.log_matching_pod"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator._build_find_pod_label_selector"))
+    @patch(JOB_OPERATORS_PATH.format("KubernetesJobOperator.client"), new_callable=mock.PropertyMock)
+    def test_get_pods_stop_when_more_pods_than_parallelism(
+        self, mock_client, mock_build_find_pod_label_selector, mock_log_matching_pod, mock_time
+    ):
+        mock_time.monotonic.return_value = 0.0
+        mock_build_find_pod_label_selector.return_value = {"dag_id": "fakedag", "task_id": "faketask"}
+        mock_pod_1 = mock.MagicMock()
+        mock_pod_2 = mock.MagicMock()
+        mock_client.return_value.list_namespaced_pod.return_value = k8s.V1PodList(
+            items=[mock_pod_1, mock_pod_2]
+        )
+
+        op = KubernetesJobOperator(task_id="faketask", parallelism=1)
+
+        result = op.get_pods(mock.MagicMock(), mock.MagicMock())
+
+        assert result == [mock_pod_1, mock_pod_2]
+        assert mock_client.return_value.list_namespaced_pod.call_count == 1
+        mock_time.sleep.assert_not_called()
+
+    def test_discover_pods_retry_number_is_deprecated(self):
+        with pytest.warns(AirflowProviderDeprecationWarning, match="discover_pods_retry_number"):
+            KubernetesJobOperator(task_id="faketask", parallelism=1, discover_pods_retry_number=2)
+
+    def test_no_deprecation_warning_without_discover_pods_retry_number(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", AirflowProviderDeprecationWarning)
+            KubernetesJobOperator(task_id="faketask", parallelism=1)
 
     @pytest.mark.non_db_test_override
     @pytest.mark.parametrize(

@@ -2031,9 +2031,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 None,
@@ -2055,9 +2052,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 2,
@@ -2080,9 +2074,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 2,
@@ -2104,9 +2095,6 @@ REQUEST_TEST_CASES = [
         client_mock=ClientMock(
             method_path="xcoms.set",
             args=(
-                "test_dag",
-                "test_run",
-                "test_task",
                 "test_key",
                 '{"key": "test_key", "value": {"key2": "value2"}}',
                 None,
@@ -2168,7 +2156,9 @@ REQUEST_TEST_CASES = [
     ),
     RequestTestCase(
         message=SucceedTask(
-            end_date=timezone.parse("2024-10-31T12:00:00Z"), rendered_map_index="test success task"
+            end_date=timezone.parse("2024-10-31T12:00:00Z"),
+            rendered_map_index="test success task",
+            context_carrier={"baggage": "k=v"},
         ),
         client_mock=ClientMock(
             method_path="task_instances.succeed",
@@ -2178,6 +2168,7 @@ REQUEST_TEST_CASES = [
                 "task_outlets": None,
                 "when": timezone.parse("2024-10-31T12:00:00Z"),
                 "rendered_map_index": "test success task",
+                "context_carrier": {"baggage": "k=v"},
             },
         ),
         test_id="succeed_task",

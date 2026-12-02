@@ -60,6 +60,7 @@ from airflow.models.backfill import (
     InvalidBackfillDate,
     InvalidBackfillDateRange,
     InvalidBackfillDirection,
+    InvalidBackfillTaskIds,
     InvalidReprocessBehavior,
     NoBackfillRunsToCreate,
     _create_backfill,
@@ -274,6 +275,7 @@ def create_backfill(
             triggering_user_name=user.get_name(),
             reprocess_behavior=backfill_request.reprocess_behavior,
             run_on_latest_version=resolved_run_on_latest,
+            task_ids=backfill_request.task_ids,  # <-- ADDED
         )
         return BackfillResponse.model_validate(backfill_obj)
     except OperationalError as e:
@@ -302,6 +304,7 @@ def create_backfill(
         InvalidBackfillDate,
         InvalidBackfillDateRange,
         InvalidBackfillConf,
+        InvalidBackfillTaskIds,
         NoBackfillRunsToCreate,
     ) as e:
         raise RequestValidationError(str(e))
@@ -336,6 +339,7 @@ def create_backfill_dry_run(
             reverse=body.run_backwards,
             reprocess_behavior=body.reprocess_behavior,
             dag_run_conf=body.dag_run_conf,
+            task_ids=body.task_ids,  # <-- ADDED
             session=session,
         )
         backfills = [
@@ -367,5 +371,6 @@ def create_backfill_dry_run(
         InvalidBackfillDate,
         InvalidBackfillDateRange,
         InvalidBackfillConf,
+        InvalidBackfillTaskIds,
     ) as e:
         raise RequestValidationError(str(e))

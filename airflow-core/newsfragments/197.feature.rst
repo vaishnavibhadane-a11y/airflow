@@ -1,0 +1,3 @@
+Add opt-in Dag importers for Dags defined natively in the Go and Java SDKs, without a Python stub file.
+
+When ``[dag_processor] enable_lang_sdk_importers`` is set to ``True``, the Dag processor loads Dags from Go executable bundles (read from the ``airflow-metadata.yaml`` manifest in the ``AFBNDL01`` footer) and from Java JARs that contain ``META-INF/airflow-dags.json``. Each task is created as a stub task and routed to the language runtime through ``[dag_processor] executable_dag_queue`` (default ``golang``) and ``[dag_processor] java_dag_queue`` (default ``java``). The feature is disabled by default.

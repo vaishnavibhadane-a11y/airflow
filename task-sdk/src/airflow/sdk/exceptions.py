@@ -127,6 +127,18 @@ class AirflowFailException(AirflowException):
     """Raise when the task should be failed without retrying."""
 
 
+class AirflowResultException(AirflowException):
+    """Raise to publish a value as a return XCom and signal task failure."""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+        super().__init__("Task failed with an XCom result")
+
+    def serialize(self):
+        cls = self.__class__
+        return f"{cls.__module__}.{cls.__name__}", (), {"value": self.value}
+
+
 class _AirflowExecuteWithInactiveAssetExecption(AirflowFailException):
     main_message: str
 

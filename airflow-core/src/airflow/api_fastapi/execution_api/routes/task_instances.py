@@ -40,7 +40,7 @@ from sqlalchemy.sql import select
 from structlog.contextvars import bind_contextvars
 
 from airflow._shared.observability.metrics import stats
-from airflow._shared.observability.traces import extract_carrier_context, override_ids
+from airflow._shared.observability.traces import extract_carrier_context, merge_task_carriers, override_ids
 from airflow._shared.state import TaskScope
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTGenerator
@@ -76,19 +76,25 @@ from airflow.api_fastapi.execution_api.security import (
     require_auth,
 )
 from airflow.configuration import conf
-from airflow.exceptions import InvalidPartitionKeyError, TaskNotFound
+from airflow.exceptions import InvalidPartitionKeyError, NotMapped, TaskNotFound
 from airflow.models.asset import AssetActive
 from airflow.models.base import ID_LEN
 from airflow.models.dag import DagModel
 from airflow.models.dagrun import DagRun as DR
+from airflow.models.expandinput import NotFullyPopulated
 from airflow.models.hitl import HITLDetail
 from airflow.models.log import Log
-from airflow.models.taskinstance import TaskInstance as TI, _stop_remaining_tasks
+from airflow.models.taskinstance import (
+    TaskInstance as TI,
+    _get_relevant_map_indexes,
+    _stop_remaining_tasks,
+)
 from airflow.models.taskinstancehistory import TaskInstanceHistory as TIH
 from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.trigger import Trigger, handle_event_submit
 from airflow.models.xcom import XComModel
 from airflow.serialization.definitions.assets import SerializedAsset, SerializedAssetUniqueKey
+from airflow.serialization.definitions.mappedoperator import get_mapped_ti_count
 from airflow.state import get_state_backend
 from airflow.triggers.base import TriggerEvent
 from airflow.utils.sqlalchemy import get_dialect_name
@@ -109,6 +115,12 @@ ti_id_router = VersionedAPIRouter(
 
 log = structlog.get_logger(__name__)
 tracer = trace.get_tracer(__name__)
+
+# The OpenTelemetry SDK default; keeps the lookup bounded for large mapped upstream tasks.
+MAX_SPAN_LINKS = 128
+# The merged carrier is capped in bytes anyway, so reading every carrier of a large mapped
+# upstream task at each task start would cost much and add little.
+MAX_MERGED_UPSTREAM_CARRIERS = 128
 
 
 @ti_id_router.patch(
@@ -324,6 +336,17 @@ def ti_run(
             context.next_method = ti.next_method
             context.next_kwargs = ti.next_kwargs
             context.start_date = ti.start_date
+
+        if conf.getboolean("traces", "propagate_task_context"):
+            if carrier := _merge_upstream_context(
+                task_instance_id,
+                dag_run=dr,
+                task_id=ti.task_id,
+                map_index=ti.map_index,
+                dag_bag=dag_bag,
+                session=session,
+            ):
+                context.context_carrier = carrier
     except DataError:
         # Let the app-level DataErrorHandler return a 422 (not the opaque 500 below).
         raise
@@ -464,7 +487,13 @@ def ti_update_state(
 
     # We exclude_unset to avoid updating fields that are not set in the payload
     data = ti_patch_payload.model_dump(
-        exclude={"task_outlets", "outlet_events", "retry_delay_seconds", "retry_reason"},
+        exclude={
+            "task_outlets",
+            "outlet_events",
+            "retry_delay_seconds",
+            "retry_reason",
+            "context_carrier",
+        },
         exclude_unset=True,
     )
     if "rendered_map_index" in data:
@@ -559,7 +588,117 @@ def ti_update_state(
         callback()
 
 
-def _emit_task_span(ti, state):
+def _get_upstream_carriers(
+    *,
+    dag_run: DR,
+    task_id: str,
+    map_index: int,
+    dag_bag: DagBagDep,
+    session: SessionDep,
+    limit: int,
+) -> list[dict[str, str]]:
+    """Get the trace carriers of the direct upstream task instances the given one depends on."""
+    dag = dag_bag.get_dag_for_run(dag_run=dag_run, session=session)
+    if not dag or not (task := dag.task_dict.get(task_id)) or not task.upstream_task_ids:
+        return []
+
+    ti_count: int | None = None
+    if map_index >= 0:
+        with contextlib.suppress(NotFullyPopulated, NotMapped):
+            ti_count = get_mapped_ti_count(task, dag_run.run_id, session=session)
+
+    conditions = []
+    for upstream_id in task.upstream_task_ids:
+        relevant = _get_relevant_map_indexes(
+            task=task,
+            run_id=dag_run.run_id,
+            map_index=map_index,
+            relative=dag.task_dict[upstream_id],
+            ti_count=ti_count,
+            session=session,
+        )
+        if relevant is None:
+            conditions.append(TI.task_id == upstream_id)
+        else:
+            indexes = [relevant] if isinstance(relevant, int) else relevant
+            conditions.append(and_(TI.task_id == upstream_id, TI.map_index.in_(indexes)))
+
+    carriers = session.scalars(
+        select(TI.context_carrier)
+        .where(TI.dag_id == dag_run.dag_id, TI.run_id == dag_run.run_id, or_(*conditions))
+        .order_by(TI.task_id, TI.map_index)
+        .limit(limit)
+    )
+    return [carrier for carrier in carriers if isinstance(carrier, dict)]
+
+
+def _get_upstream_span_links(ti: TI, *, dag_bag: DagBagDep, session: SessionDep) -> list[trace.Link]:
+    """
+    Build span links to the task spans of the direct upstream task instances.
+
+    A task can have several upstream tasks but a span has only one parent, so the
+    task span keeps the Dag run as its parent and records dependencies as links.
+    """
+    if not ti.dag_run or not isinstance(ti.dag_run.context_carrier, dict):
+        return []
+    try:
+        dr_ctx = extract_carrier_context(ti.dag_run.context_carrier)
+        if not trace.get_current_span(context=dr_ctx).get_span_context().trace_flags.sampled:
+            return []
+        # Savepoint: a failed lookup must not abort the transaction updating the task state.
+        with session.begin_nested():
+            carriers = _get_upstream_carriers(
+                dag_run=ti.dag_run,
+                task_id=ti.task_id,
+                map_index=ti.map_index,
+                dag_bag=dag_bag,
+                session=session,
+                limit=MAX_SPAN_LINKS,
+            )
+        span_contexts = (
+            trace.get_current_span(extract_carrier_context(carrier)).get_span_context()
+            for carrier in carriers
+        )
+        return [trace.Link(span_context) for span_context in span_contexts if span_context.is_valid]
+    except Exception:
+        log.warning("Failed to find upstream task spans", exc_info=True)
+        return []
+
+
+def _merge_upstream_context(
+    task_instance_id: UUID,
+    *,
+    dag_run: DR,
+    task_id: str,
+    map_index: int,
+    dag_bag: DagBagDep,
+    session: SessionDep,
+) -> dict[str, str] | None:
+    """Merge the context propagated by upstream tasks into the carrier of a starting task instance."""
+    try:
+        # Savepoint: a tracing failure must not prevent the task from starting.
+        with session.begin_nested():
+            carrier = session.scalar(select(TI.context_carrier).where(TI.id == task_instance_id))
+            merged = merge_task_carriers(
+                carrier or {},
+                _get_upstream_carriers(
+                    dag_run=dag_run,
+                    task_id=task_id,
+                    map_index=map_index,
+                    dag_bag=dag_bag,
+                    session=session,
+                    limit=MAX_MERGED_UPSTREAM_CARRIERS,
+                ),
+            )
+            # Stored so that the context also reaches tasks further downstream.
+            session.execute(update(TI).where(TI.id == task_instance_id).values(context_carrier=merged))
+    except Exception:
+        log.warning("Failed to propagate trace context from upstream tasks", exc_info=True)
+        return None
+    return merged
+
+
+def _emit_task_span(ti, state, *, links: Sequence[trace.Link] = ()):
     # just to be safe
     if not ti.dag_run:
         return
@@ -591,6 +730,7 @@ def _emit_task_span(ti, state):
             name=name,
             start_time=int(min(start_time_candidates).timestamp() * 1e9),
             context=dr_ctx,
+            links=links,
         )
 
         span.set_attributes(
@@ -659,6 +799,8 @@ def _create_ti_state_update_query_and_update_state(
     asset_callbacks: Sequence[Callable[[], None]] = ()
     if isinstance(ti_patch_payload, (TITerminalStatePayload, TIRetryStatePayload, TISuccessStatePayload)):
         ti = session.get(TI, task_instance_id, with_for_update={"of": TI})
+        # Looked up before anything below leaves unflushed changes in the session.
+        links = _get_upstream_span_links(ti, dag_bag=dag_bag, session=session) if ti is not None else []
         updated_state = TaskInstanceState(ti_patch_payload.state.value)
         if session.bind is not None:
             query = TI.duration_expression_update(ti_patch_payload.end_date, query, session.bind)
@@ -687,6 +829,12 @@ def _create_ti_state_update_query_and_update_state(
             query = query.values(retry_delay_override=retry_delay_override, retry_reason=retry_reason)
         elif isinstance(ti_patch_payload, TISuccessStatePayload):
             if ti is not None:
+                if ti_patch_payload.context_carrier and conf.getboolean("traces", "propagate_task_context"):
+                    query = query.values(
+                        context_carrier=merge_task_carriers(
+                            ti.context_carrier or {}, [ti_patch_payload.context_carrier]
+                        )
+                    )
                 asset_callbacks = TI.register_asset_changes_in_db(
                     ti,
                     ti_patch_payload.task_outlets,
@@ -694,7 +842,7 @@ def _create_ti_state_update_query_and_update_state(
                     session=session,
                 )
         try:
-            _emit_task_span(ti, state=updated_state)
+            _emit_task_span(ti, state=updated_state, links=links)
         except Exception:
             log.warning("Failed to emit task span", exc_info=True)
     elif isinstance(ti_patch_payload, TIDeferredStatePayload):

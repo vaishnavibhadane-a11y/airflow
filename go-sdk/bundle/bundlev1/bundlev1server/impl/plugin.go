@@ -56,6 +56,18 @@ var _ plugin.GRPCPlugin = (*BundleGRPCPlugin)(nil)
 // Type assertion -- it must be a rpc plugin (even if it just returns errors)
 var _ plugin.Plugin = (*BundleGRPCPlugin)(nil)
 
+func buildContextCarrier(otelContext map[string]string) *map[string]any {
+	if len(otelContext) == 0 {
+		return nil
+	}
+
+	contextCarrier := make(map[string]any, len(otelContext))
+	for key, value := range otelContext {
+		contextCarrier[key] = value
+	}
+	return &contextCarrier
+}
+
 func (p *BundleGRPCPlugin) GRPCServer(broker *plugin.GRPCBroker, s *grpc.Server) error {
 	impl := p.Factory()
 	proto.RegisterDagBundleServer(s, &server{
@@ -142,13 +154,12 @@ func (g *server) executeTask(ctx context.Context, executeTask *proto.ExecuteTask
 	workload := api.ExecuteTaskWorkload{
 		Token: executeTask.GetToken(),
 		TI: bundlev1.TaskInstance{
-			DagId:     ti.GetDagId(),
-			Id:        id,
-			RunId:     ti.GetRunId(),
-			TaskId:    ti.GetTaskId(),
-			TryNumber: int(ti.GetTryNumber()),
-			// TODO: support otel context carrier
-			// ContextCarrier: (map[string]any)(ti.GetOtelContext()),
+			DagId:          ti.GetDagId(),
+			ContextCarrier: buildContextCarrier(ti.GetOtelContext()),
+			Id:             id,
+			RunId:          ti.GetRunId(),
+			TaskId:         ti.GetTaskId(),
+			TryNumber:      int(ti.GetTryNumber()),
 		},
 		BundleInfo: bundlev1.BundleInfo{
 			Name: bundle.GetName(),

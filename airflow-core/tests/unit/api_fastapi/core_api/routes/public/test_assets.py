@@ -35,8 +35,10 @@ from airflow.models.asset import (
     AssetDagRunQueue,
     AssetEvent,
     AssetModel,
+    AssetPartitionDagRun,
     AssetWatcherModel,
     DagScheduleAssetReference,
+    PartitionedAssetKeyLog,
     TaskOutletAssetReference,
 )
 from airflow.models.base import ID_LEN
@@ -2237,3 +2239,212 @@ class TestDeleteDagAssetQueuedEvent(TestQueuedEventEndpoint):
             response.json()["detail"]
             == "Queued event with dag_id: `not_exists` and asset_id: `1` was not found"
         )
+
+
+class TestDeletePartitionedQueuedEvents(TestQueuedEventEndpoint):
+    @pytest.fixture(autouse=True)
+    def cleanup_partitioned_tables(self, session):
+        session.execute(delete(PartitionedAssetKeyLog))
+        session.execute(delete(AssetPartitionDagRun))
+        session.commit()
+        yield
+        session.execute(delete(PartitionedAssetKeyLog))
+        session.execute(delete(AssetPartitionDagRun))
+        session.commit()
+
+    def _create_pending_partitioned_event(
+        self,
+        session,
+        *,
+        dag_id: str,
+        asset_id: int,
+        source_partition_key: str,
+        target_partition_key: str | None = None,
+        apdr: AssetPartitionDagRun | None = None,
+        created_dag_run_id: int | None = None,
+        created_at=DEFAULT_DATE,
+    ) -> tuple[AssetPartitionDagRun, PartitionedAssetKeyLog]:
+        target_key = target_partition_key or source_partition_key
+        if apdr is None:
+            apdr = AssetPartitionDagRun(
+                target_dag_id=dag_id,
+                partition_key=target_key,
+                created_dag_run_id=created_dag_run_id,
+            )
+            session.add(apdr)
+            session.flush()
+
+        event = AssetEvent(
+            asset_id=asset_id,
+            partition_key=source_partition_key,
+            timestamp=created_at,
+        )
+        session.add(event)
+        session.flush()
+
+        pakl = PartitionedAssetKeyLog(
+            asset_id=asset_id,
+            asset_event_id=event.id,
+            asset_partition_dag_run_id=apdr.id,
+            source_partition_key=source_partition_key,
+            target_dag_id=dag_id,
+            target_partition_key=target_key,
+            created_at=created_at,
+        )
+        session.add(pakl)
+        session.commit()
+        return apdr, pakl
+
+    def test_delete_asset_queued_events_with_partition_key(self, test_client, session, create_dummy_dag):
+        dag, _ = create_dummy_dag()
+        dag_id = dag.dag_id
+        (asset,) = self.create_assets(session=session, num=1)
+        self._create_asset_dag_run_queues(dag_id, asset.id, session)
+
+        apdr_target, _ = self._create_pending_partitioned_event(
+            session, dag_id=dag_id, asset_id=asset.id, source_partition_key="2026-01-01"
+        )
+        apdr_other, _ = self._create_pending_partitioned_event(
+            session, dag_id=dag_id, asset_id=asset.id, source_partition_key="2026-01-02"
+        )
+        apdr_target_id = apdr_target.id
+        apdr_other_id = apdr_other.id
+
+        response = test_client.delete(
+            f"/assets/{asset.id}/queuedEvents",
+            params={"partition_key": "2026-01-01"},
+        )
+
+        assert response.status_code == 204
+        session.expire_all()
+        # Non-partitioned queue entry and other partition must remain untouched
+        assert len(session.scalars(select(AssetDagRunQueue)).all()) == 1
+        remaining_apdrs = session.scalars(select(AssetPartitionDagRun)).all()
+        assert [row.id for row in remaining_apdrs] == [apdr_other_id]
+        remaining_pakls = session.scalars(select(PartitionedAssetKeyLog)).all()
+        assert [row.source_partition_key for row in remaining_pakls] == ["2026-01-02"]
+        assert session.get(AssetPartitionDagRun, apdr_target_id) is None
+
+    def test_delete_dag_asset_queued_events_with_partition_key_retains_partial_apdr(
+        self, test_client, session, create_dummy_dag
+    ):
+        dag, _ = create_dummy_dag()
+        dag_id = dag.dag_id
+        asset1, asset2 = self.create_assets(session=session, num=2)
+
+        apdr, _ = self._create_pending_partitioned_event(
+            session, dag_id=dag_id, asset_id=asset1.id, source_partition_key="part-a"
+        )
+        self._create_pending_partitioned_event(
+            session, dag_id=dag_id, asset_id=asset2.id, source_partition_key="part-a", apdr=apdr
+        )
+        apdr_id = apdr.id
+
+        # Delete only asset1's event for part-a; apdr still waits on asset2
+        response = test_client.delete(
+            f"/dags/{dag_id}/assets/{asset1.id}/queuedEvents",
+            params={"partition_key": "part-a"},
+        )
+        assert response.status_code == 204
+        session.expire_all()
+        assert session.get(AssetPartitionDagRun, apdr_id) is not None
+        remaining_pakls = session.scalars(select(PartitionedAssetKeyLog)).all()
+        assert len(remaining_pakls) == 1
+        assert remaining_pakls[0].asset_id == asset2.id
+
+        # Now delete remaining events for part-a on the Dag; apdr should be cleaned up
+        response = test_client.delete(
+            f"/dags/{dag_id}/assets/queuedEvents",
+            params={"partition_key": "part-a"},
+        )
+        assert response.status_code == 204
+        session.expire_all()
+        assert session.get(AssetPartitionDagRun, apdr_id) is None
+        assert session.scalars(select(PartitionedAssetKeyLog)).all() == []
+
+    def test_delete_with_partition_key_ignores_already_triggered_apdr_and_returns_404(
+        self, test_client, session, create_dummy_dag
+    ):
+        dag, _ = create_dummy_dag()
+        dag_id = dag.dag_id
+        dr = session.scalar(select(DagRun).where(DagRun.dag_id == dag_id))
+        assert dr is not None
+        (asset,) = self.create_assets(session=session, num=1)
+
+        # Simulate an APDR whose DagRun was already created (history row, not pending)
+        self._create_pending_partitioned_event(
+            session,
+            dag_id=dag_id,
+            asset_id=asset.id,
+            source_partition_key="already-run",
+            created_dag_run_id=dr.id,
+        )
+
+        resp_asset = test_client.delete(
+            f"/assets/{asset.id}/queuedEvents",
+            params={"partition_key": "already-run"},
+        )
+        assert resp_asset.status_code == 404
+        assert (
+            resp_asset.json()["detail"]
+            == f"Queue event with asset_id: `{asset.id}` and partition_key: `already-run` was not found"
+        )
+
+        resp_dag = test_client.delete(
+            f"/dags/{dag_id}/assets/queuedEvents",
+            params={"partition_key": "already-run"},
+        )
+        assert resp_dag.status_code == 404
+        assert (
+            resp_dag.json()["detail"]
+            == f"Queue event with dag_id: `{dag_id}` and partition_key: `already-run` was not found"
+        )
+
+        resp_dag_asset = test_client.delete(
+            f"/dags/{dag_id}/assets/{asset.id}/queuedEvents",
+            params={"partition_key": "already-run"},
+        )
+        assert resp_dag_asset.status_code == 404
+        assert (
+            resp_dag_asset.json()["detail"]
+            == f"Queued event with dag_id: `{dag_id}` and asset_id: `{asset.id}` and partition_key: `already-run` was not found"
+        )
+
+    def test_delete_with_partition_key_and_before_filter(self, test_client, session, create_dummy_dag):
+        dag, _ = create_dummy_dag()
+        dag_id = dag.dag_id
+        (asset,) = self.create_assets(session=session, num=1)
+
+        later_time = DEFAULT_DATE + timedelta(hours=2)
+        apdr, _ = self._create_pending_partitioned_event(
+            session,
+            dag_id=dag_id,
+            asset_id=asset.id,
+            source_partition_key="2026-02-01",
+            created_at=later_time,
+        )
+        apdr_id = apdr.id
+
+        # Before cutoff is earlier than created_at -> nothing deleted -> 404
+        resp_before = test_client.delete(
+            f"/dags/{dag_id}/assets/{asset.id}/queuedEvents",
+            params={
+                "partition_key": "2026-02-01",
+                "before": (DEFAULT_DATE + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert resp_before.status_code == 404
+        session.expire_all()
+        assert session.get(AssetPartitionDagRun, apdr_id) is not None
+
+        # Before cutoff is after created_at -> deleted -> 204
+        resp_after = test_client.delete(
+            f"/dags/{dag_id}/assets/{asset.id}/queuedEvents",
+            params={
+                "partition_key": "2026-02-01",
+                "before": (DEFAULT_DATE + timedelta(hours=3)).isoformat(),
+            },
+        )
+        assert resp_after.status_code == 204
+        session.expire_all()
+        assert session.get(AssetPartitionDagRun, apdr_id) is None

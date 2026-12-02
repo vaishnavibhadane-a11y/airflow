@@ -939,6 +939,9 @@ extra-links:
   - airflow.providers.microsoft.azure.operators.synapse.AzureSynapsePipelineRunLink
   - airflow.providers.microsoft.azure.operators.powerbi.PowerBILink
 
+auth-managers:
+  - airflow.providers.microsoft.azure.auth_manager.azure_auth_manager.AzureAuthManager
+
 config:
   azure_remote_logging:
     description: |
@@ -960,3 +963,51 @@ config:
         type: string
         example: "append_blob"
         default: "block_blob"
+  azure_auth_manager:
+    description: This section contains settings for the Azure (Microsoft Entra ID) auth manager integration.
+    options:
+      tenant_id:
+        description: |
+          Microsoft Entra ID tenant id used to authenticate users.
+        type: string
+        version_added: 13.6.0
+        example: ~
+        default: ~
+      client_id:
+        description: |
+          Application (client) id of the Entra ID app registration configured for Airflow.
+        type: string
+        version_added: 13.6.0
+        example: ~
+        default: ~
+      client_secret:
+        description: |
+          Client secret of the Entra ID app registration configured for Airflow.
+        type: string
+        sensitive: true
+        version_added: 13.6.0
+        example: ~
+        default: ~
+      group_role_mapping:
+        description: |
+          JSON object mapping an Entra ID app role or group id to an Airflow role. Roles in the
+          ``roles`` claim are checked first, ``groups`` is the fallback.
+        type: string
+        version_added: 13.6.0
+        example: '{"<group-object-id>":"Admin"}'
+        default: "{{}}"
+      role_permission_mapping:
+        description: |
+          JSON object mapping an Airflow role to the methods it may use on each resource type.
+          Permissions from all of a user's roles are combined.
+        type: string
+        version_added: 13.6.0
+        example: '{"Admin":{"Dag":["GET","POST","PUT","DELETE"], "Pool":["GET"]}}'
+        default: "{{}}"
+      group_team_mapping:
+        description: |
+          JSON object mapping an Entra ID group id to an Airflow team name (multi-team mode).
+        type: string
+        version_added: 13.6.0
+        example: '{"<group-object-id>": "team-a"}'
+        default: "{{}}"

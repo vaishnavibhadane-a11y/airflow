@@ -64,9 +64,9 @@ from uuid import UUID
 import attrs
 import msgspec
 import structlog
-from opentelemetry import propagate
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
+from airflow.sdk._shared.observability.traces import inject_carrier_context
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetEventResponse,
@@ -234,7 +234,7 @@ class CommsDecoder(Generic[ReceiveMsgType, SendMsgType]):
 
     def _make_frame(self, msg: SendMsgType) -> _RequestFrame:
         carrier: dict[str, str] = {}
-        propagate.inject(carrier)
+        inject_carrier_context(carrier)
         return _RequestFrame(id=next(self.id_counter), body=msg.model_dump(), context_carrier=carrier or None)
 
     @property

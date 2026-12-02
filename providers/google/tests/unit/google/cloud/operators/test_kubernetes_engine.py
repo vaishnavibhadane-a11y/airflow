@@ -437,6 +437,28 @@ class TestGKECreateClusterOperator:
     @pytest.mark.parametrize(
         "body",
         [
+            pytest.param(
+                {"name": GKE_CLUSTER_NAME, "autopilot": {"enabled": True}},
+                id="dict",
+            ),
+            pytest.param(
+                Cluster(name=GKE_CLUSTER_NAME, autopilot={"enabled": True}),
+                id="cluster",
+            ),
+        ],
+    )
+    def test_body_with_autopilot_without_node_pools(self, body):
+        op = GKECreateClusterOperator(
+            task_id=TEST_TASK_ID,
+            project_id=TEST_PROJECT_ID,
+            location=TEST_LOCATION,
+            body=body,
+        )
+        assert op.cluster_name == GKE_CLUSTER_NAME
+
+    @pytest.mark.parametrize(
+        "body",
+        [
             None,
             {"missing_name": "test-name", "initial_node_count": 1},
             {

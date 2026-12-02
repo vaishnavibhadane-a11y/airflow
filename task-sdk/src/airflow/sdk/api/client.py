@@ -31,7 +31,7 @@ import certifi
 import httpx
 import msgspec
 import structlog
-from opentelemetry import propagate, trace
+from opentelemetry import trace
 from pydantic import BaseModel, JsonValue
 from tenacity import (
     Retrying,
@@ -43,6 +43,7 @@ from tenacity import (
 from uuid6 import uuid7
 
 from airflow.sdk import __version__
+from airflow.sdk._shared.observability.traces import inject_carrier_context
 from airflow.sdk.api.datamodels._generated import (
     API_VERSION,
     AssetEventsResponse,
@@ -228,7 +229,7 @@ def add_correlation_id(request: httpx.Request):
 
 
 def inject_trace_context(request: httpx.Request) -> None:
-    propagate.inject(request.headers)
+    inject_carrier_context(request.headers)
 
 
 def _log_and_trace_retry(retry_state) -> None:
@@ -296,13 +297,22 @@ class TaskInstanceOperations:
         )
         self.client.patch(f"task-instances/{id}/state", content=body.model_dump_json())
 
-    def succeed(self, id: uuid.UUID, when: datetime, task_outlets, outlet_events, rendered_map_index):
+    def succeed(
+        self,
+        id: uuid.UUID,
+        when: datetime,
+        task_outlets,
+        outlet_events,
+        rendered_map_index,
+        context_carrier: dict[str, str] | None = None,
+    ):
         """Tell the API server that this TI has succeeded."""
         body = TISuccessStatePayload(
             end_date=when,
             task_outlets=task_outlets,
             outlet_events=outlet_events,
             rendered_map_index=rendered_map_index,
+            context_carrier=context_carrier,
         )
         self.client.patch(f"task-instances/{id}/state", content=body.model_dump_json())
 
@@ -615,9 +625,6 @@ class XComOperations:
 
     def set(
         self,
-        dag_id: str,
-        run_id: str,
-        task_id: str,
         key: str,
         value,
         map_index: int | None = None,
@@ -635,7 +642,7 @@ class XComOperations:
             params["map_index"] = map_index
         if mapped_length is not None and mapped_length >= 0:
             params["mapped_length"] = mapped_length
-        self.client.post(f"xcoms/{dag_id}/{run_id}/{task_id}/{key}", params=params, json=value)
+        self.client.post(f"xcoms/{key}", params=params, json=value)
         # Any error from the server will anyway be propagated down to the supervisor,
         # so we choose to send a generic response to the supervisor over the server response to
         # decouple from the server response string

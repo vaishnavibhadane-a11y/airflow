@@ -17,6 +17,9 @@
 # under the License.
 from __future__ import annotations
 
+from configparser import ConfigParser
+from unittest import mock
+
 import pytest
 from opentelemetry import baggage, context, propagate, trace
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
@@ -33,9 +36,13 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 from airflow_shared.observability.traces import (
     DEFAULT_TASK_SPAN_DETAIL_LEVEL,
+    MAX_TASK_CARRIER_BYTES,
     TASK_SPAN_DETAIL_LEVEL_KEY,
+    OverrideableRandomIdGenerator,
     build_trace_state_entries,
+    configure_otel,
     get_task_span_detail_level,
+    merge_task_carriers,
     new_dagrun_trace_carrier,
     new_task_run_carrier,
     use_carrier_context,
@@ -269,3 +276,91 @@ class TestGetTaskSpanDetailLevel:
 
         span = trace.get_current_span(ctx)
         assert get_task_span_detail_level(span) == 3
+
+
+class TestMergeTaskCarriers:
+    @pytest.mark.parametrize(
+        ("carrier", "others", "expected"),
+        [
+            pytest.param({"traceparent": "own"}, [], {"traceparent": "own"}, id="nothing-to-merge"),
+            pytest.param(
+                {"traceparent": "own"},
+                [{"traceparent": "other"}],
+                {"traceparent": "own"},
+                id="keeps-own-traceparent",
+            ),
+            pytest.param(
+                {"baggage": "a=1,b=1"},
+                [{"baggage": "b=2"}, {"baggage": "c=3"}],
+                {"baggage": "a=1,b=2,c=3"},
+                id="baggage-last-wins",
+            ),
+            pytest.param(
+                {"tracestate": f"{TASK_SPAN_DETAIL_LEVEL_KEY}=1"},
+                [{"tracestate": f"{TASK_SPAN_DETAIL_LEVEL_KEY}=2,x=1"}, {"tracestate": "x=2"}],
+                {"tracestate": f"x=2,{TASK_SPAN_DETAIL_LEVEL_KEY}=1"},
+                id="tracestate-keeps-airflow-entries",
+            ),
+            pytest.param({}, [{"x-vendor": "1"}, {"x-vendor": "2"}], {"x-vendor": "2"}, id="vendor-fields"),
+            pytest.param(
+                {"baggage": "a=1"},
+                [{"x-vendor": "x" * MAX_TASK_CARRIER_BYTES}, {"baggage": "b=2"}],
+                {"baggage": "a=1,b=2"},
+                id="ignores-oversized",
+            ),
+            pytest.param({}, [{"baggage": "", "tracestate": "!"}], {}, id="drops-empty"),
+            pytest.param(
+                {"traceparent": "own", "a": 1},
+                [{"b": None, "c": "\x00", "d": "\ud800", "\n": "e", 5: "f", "x-vendor": "1"}],
+                {"traceparent": "own", "x-vendor": "1"},
+                id="drops-invalid-fields",
+            ),
+        ],
+    )
+    def test_merge(self, carrier, others, expected):
+        assert merge_task_carriers(carrier, others) == expected
+
+
+@mock.patch("opentelemetry.trace.set_tracer_provider", autospec=True)
+@mock.patch("opentelemetry.trace.get_tracer_provider", autospec=True)
+class TestConfigureOtelWithExistingProvider:
+    """
+    Somebody else (auto-instrumentation or a vendor distro) owns the global
+    TracerProvider.
+
+    Airflow should adopt this provider instead of trying to replace it.
+    """
+
+    @staticmethod
+    def _conf(otel_on: bool) -> ConfigParser:
+        conf = ConfigParser()
+        conf.add_section("traces")
+        conf.set("traces", "otel_on", str(otel_on))
+        return conf
+
+    @pytest.mark.parametrize("otel_on", [True, False])
+    def test_patches_id_generator_onto_existing_provider(self, get_provider, set_provider, otel_on):
+        provider = TracerProvider()
+        get_provider.return_value = provider
+
+        configure_otel(self._conf(otel_on))
+
+        assert isinstance(provider.id_generator, OverrideableRandomIdGenerator)
+        set_provider.assert_not_called()
+
+    def test_keeps_airflow_generator_already_in_place(self, get_provider, set_provider):
+        generator = OverrideableRandomIdGenerator()
+        provider = TracerProvider(id_generator=generator)
+        get_provider.return_value = provider
+
+        configure_otel(self._conf(otel_on=True))
+
+        assert provider.id_generator is generator
+        set_provider.assert_not_called()
+
+    def test_otel_off_without_a_provider_does_nothing(self, get_provider, set_provider):
+        get_provider.return_value = trace.ProxyTracerProvider()
+
+        configure_otel(self._conf(otel_on=False))
+
+        set_provider.assert_not_called()

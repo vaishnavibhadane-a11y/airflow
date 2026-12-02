@@ -170,6 +170,7 @@ class TestListBackfills(TestBackfillEndpoint):
                     "id": b.id,
                     "is_paused": False,
                     "reprocess_behavior": "none",
+                    "task_ids": None,
                     "max_active_runs": 10,
                     "to_date": to_iso(to_date),
                     "updated_at": mock.ANY,
@@ -199,6 +200,7 @@ class TestGetBackfill(TestBackfillEndpoint):
             "id": backfill.id,
             "is_paused": False,
             "reprocess_behavior": "none",
+            "task_ids": None,
             "max_active_runs": 10,
             "to_date": to_iso(to_date),
             "updated_at": mock.ANY,
@@ -292,6 +294,7 @@ class TestCreateBackfill(TestBackfillEndpoint):
             "id": mock.ANY,
             "is_paused": False,
             "reprocess_behavior": repro_exp,
+            "task_ids": None,
             "max_active_runs": 5,
             "to_date": to_date_iso,
             "updated_at": mock.ANY,
@@ -1137,6 +1140,7 @@ class TestCreateBackfillPartitioned(TestBackfillEndpoint):
                 "id": mock.ANY,
                 "is_paused": False,
                 "reprocess_behavior": "none",
+                "task_ids": None,
                 "max_active_runs": 5,
                 "to_date": "2026-02-20T00:00:00Z",
                 "updated_at": mock.ANY,
@@ -1296,6 +1300,7 @@ class TestCancelBackfill(TestBackfillEndpoint):
             "id": backfill.id,
             "is_paused": True,
             "reprocess_behavior": "none",
+            "task_ids": None,
             "max_active_runs": 10,
             "to_date": to_iso(to_date),
             "updated_at": mock.ANY,
@@ -1416,6 +1421,7 @@ class TestPauseBackfill(TestBackfillEndpoint):
             "id": backfill.id,
             "is_paused": True,
             "reprocess_behavior": "none",
+            "task_ids": None,
             "max_active_runs": 10,
             "to_date": to_iso(to_date),
             "updated_at": mock.ANY,
@@ -1494,6 +1500,7 @@ class TestUnpauseBackfill(TestBackfillEndpoint):
             "id": backfill.id,
             "is_paused": False,
             "reprocess_behavior": "none",
+            "task_ids": None,
             "max_active_runs": 10,
             "to_date": to_iso(to_date),
             "updated_at": mock.ANY,
@@ -1514,3 +1521,56 @@ class TestUnpauseBackfill(TestBackfillEndpoint):
         assert (
             response_detail["msg"] == "Input should be a valid integer, unable to parse string as an integer"
         )
+
+
+class TestCreateSubsetBackfill(TestBackfillEndpoint):
+    def test_create_backfill_with_task_ids(self, session, dag_maker, test_client):
+        with dag_maker(session=session, dag_id="TEST_SUBSET_DAG", schedule="0 * * * *") as dag:
+            EmptyOperator(task_id="op1")
+            EmptyOperator(task_id="op2")
+        session.scalars(select(DagModel)).all()
+        session.commit()
+        from_date = timezone.datetime(2026, 1, 1)
+        to_date = timezone.datetime(2026, 1, 1)
+
+        response = test_client.post(
+            "/backfills",
+            json={
+                "dag_id": dag.dag_id,
+                "from_date": to_iso(from_date),
+                "to_date": to_iso(to_date),
+                "task_ids": ["op1"],
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["dag_id"] == dag.dag_id
+        assert body["task_ids"] == ["op1"]
+
+    @pytest.mark.parametrize(
+        "invalid_task_ids",
+        [
+            [],
+            ["non_existent_task"],
+        ],
+    )
+    def test_create_backfill_invalid_task_ids_returns_422(
+        self, session, dag_maker, test_client, invalid_task_ids
+    ):
+        with dag_maker(session=session, dag_id="TEST_SUBSET_DAG", schedule="0 * * * *") as dag:
+            EmptyOperator(task_id="op1")
+        session.scalars(select(DagModel)).all()
+        session.commit()
+        from_date = timezone.datetime(2026, 1, 1)
+        to_date = timezone.datetime(2026, 1, 1)
+
+        response = test_client.post(
+            "/backfills",
+            json={
+                "dag_id": dag.dag_id,
+                "from_date": to_iso(from_date),
+                "to_date": to_iso(to_date),
+                "task_ids": invalid_task_ids,
+            },
+        )
+        assert response.status_code == 422

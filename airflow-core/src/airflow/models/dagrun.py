@@ -1188,12 +1188,6 @@ class DagRun(Base, LoggingMixin):
                         not getattr(t.task, "depends_on_previous_task_ids", None) for t in self.tis if t.task
                     )
                     and all(
-                        getattr(t.task, "max_active_tis_per_dag", None) is None for t in self.tis if t.task
-                    )
-                    and all(
-                        getattr(t.task, "max_active_tis_per_dagrun", None) is None for t in self.tis if t.task
-                    )
-                    and all(
                         t.state not in (TaskInstanceState.DEFERRED, TaskInstanceState.AWAITING_INPUT)
                         for t in self.tis
                     )
@@ -1780,6 +1774,27 @@ class DagRun(Base, LoggingMixin):
             session=session,
         )
         self._create_task_instances(self.dag_id, tis_to_create, created_counts, hook_is_noop, session=session)
+
+        
+        if self.backfill_id is not None:  # <-- ADDED
+            from airflow.models.backfill import Backfill  # <-- ADDED
+
+            backfill_task_ids = session.scalar(  # <-- ADDED
+                select(Backfill.task_ids).where(Backfill.id == self.backfill_id)  # <-- ADDED
+            )  # <-- ADDED
+            if backfill_task_ids is not None:  # <-- ADDED
+                session.execute(  # <-- ADDED
+                    update(TI)  # <-- ADDED
+                    .where(  # <-- ADDED
+                        TI.dag_id == self.dag_id,  # <-- ADDED
+                        TI.run_id == self.run_id,  # <-- ADDED
+                        TI.task_id.notin_(backfill_task_ids),  # <-- ADDED
+                    )  # <-- ADDED
+                    .values(state=TaskInstanceState.SKIPPED) 
+                    .execution_options(synchronize_session="fetch") # <-- ADDED
+                )  # <-- ADDED
+                session.flush()  # <-- ADDED
+
 
     def _check_for_removed_or_restored_tasks(
         self, dag: SerializedDAG, ti_mutation_hook, *, session: Session

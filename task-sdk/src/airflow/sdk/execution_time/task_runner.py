@@ -26,7 +26,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from itertools import product
 from pathlib import Path
@@ -36,15 +36,20 @@ from urllib.parse import quote
 import attrs
 import lazy_object_proxy
 import structlog
-from opentelemetry import trace
+from opentelemetry import context as otel_context, trace
 from opentelemetry.trace import INVALID_SPAN, Status, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import AwareDatetime, ConfigDict, Field, JsonValue, TypeAdapter
 from structlog.contextvars import bind_contextvars
 
 from airflow.dag_processing.bundles.base import BaseDagBundle, BundleVersionLock
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.sdk._shared.observability.metrics import stats
-from airflow.sdk._shared.observability.traces import get_task_span_detail_level, use_carrier_context
+from airflow.sdk._shared.observability.traces import (
+    extract_carrier_context,
+    get_task_span_detail_level,
+    get_valid_carrier_fields,
+)
 from airflow.sdk._shared.template_rendering import truncate_rendered_value
 from airflow.sdk.api.client import get_hostname, getuser
 from airflow.sdk.api.datamodels._generated import (
@@ -74,6 +79,7 @@ from airflow.sdk.exceptions import (
     AirflowFailException,
     AirflowInactiveAssetInInletOrOutletException,
     AirflowRescheduleException,
+    AirflowResultException,
     AirflowRuntimeError,
     AirflowSensorTimeout,
     AirflowTaskTerminated,
@@ -199,13 +205,55 @@ class detail_span:
         return wrapper
 
 
+def _extract_propagated_context(
+    carrier: dict[str, str], task_carrier: dict[str, str]
+) -> otel_context.Context:
+    w3c_context = TraceContextTextMapPropagator().extract(task_carrier)
+    try:
+        ctx = extract_carrier_context(carrier)
+        merged = trace.get_current_span(ctx).get_span_context()
+        if not merged.is_valid:
+            return ctx
+        # Upstream fields may enrich tracestate, but only the task carrier identifies its parent.
+        parent = trace.get_current_span(w3c_context)
+        if not parent.get_span_context().is_valid:
+            parent = trace.get_current_span(extract_carrier_context(task_carrier))
+        own = parent.get_span_context()
+        if (own.trace_id, own.span_id) == (merged.trace_id, merged.span_id):
+            return ctx
+        return trace.set_span_in_context(parent, ctx)
+    except Exception:
+        log.warning("Failed to extract the trace context of upstream tasks", exc_info=True)
+        return w3c_context
+
+
+@contextmanager
+def _attach_context(ctx: otel_context.Context):
+    token = otel_context.attach(ctx)
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
 @contextmanager
 def _make_task_span(msg: StartupDetails):
+    parent_context: otel_context.Context | None = None
+    attached: AbstractContextManager = nullcontext()
+    if msg.ti_context.context_carrier:
+        parent_context = _extract_propagated_context(
+            msg.ti_context.context_carrier, msg.ti.context_carrier or {}
+        )
+        # Starting a span only makes the span current; this makes e.g. Baggage available to the task.
+        attached = _attach_context(parent_context)
+    elif msg.ti.context_carrier is not None:
+        parent_context = extract_carrier_context(msg.ti.context_carrier)
+        attached = _attach_context(parent_context)
     ti = msg.ti
     span_name = f"worker.{ti.task_id}"
     if ti.map_index is not None and ti.map_index >= 0:
         span_name += f"[{ti.map_index}]"
-    with use_carrier_context(ti.context_carrier), tracer.start_as_current_span(span_name) as span:
+    with attached, tracer.start_as_current_span(span_name, context=parent_context) as span:
         span.set_attributes(
             {
                 "airflow.dag_id": ti.dag_id,
@@ -258,6 +306,13 @@ class RuntimeTaskInstance(TaskInstance):
     rendered_map_index: str | None = None
 
     sentry_integration: str = ""
+
+    downstream_context_carrier: dict[str, str] = Field(default_factory=dict)
+    """
+    OpenTelemetry carrier made available to downstream tasks when this task succeeds.
+
+    Requires ``[traces] propagate_task_context``. Populate it with ``opentelemetry.propagate.inject``.
+    """
 
     @property
     def stats_tags(self) -> dict[str, str]:
@@ -1661,6 +1716,8 @@ def _run_task_and_map_outcome(
         # We should allow retries if the task has defined it.
         log.exception("Task failed with exception")
         log.info("::group::Post Execute")
+        if isinstance(e, AirflowResultException):
+            _push_xcom_if_needed(e.value, ti, log)
         msg, state = _handle_current_task_failed(ti, e, log, context)
         error = e
     except AirflowTaskTerminated as e:
@@ -1787,6 +1844,8 @@ def _handle_current_task_success(
         outlet_events=outlet_events,
         rendered_map_index=ti.rendered_map_index,
     )
+    if carrier := get_valid_carrier_fields(ti.downstream_context_carrier):
+        msg.context_carrier = carrier
     return msg, TaskInstanceState.SUCCESS
 
 
@@ -1860,6 +1919,7 @@ def _terminal_failure(ti: RuntimeTaskInstance) -> TaskState:
         rendered_map_index=ti.rendered_map_index,
     )
 
+
 def _handle_current_task_failed(
     ti: RuntimeTaskInstance,
     exception: BaseException,
@@ -1889,6 +1949,7 @@ def _handle_current_task_failed(
             log=log,
         )
     return _finalize_task_failure(ti, context=context, log=log)
+
 
 def _finalize_task_failure(
     ti: RuntimeTaskInstance,
@@ -1948,7 +2009,6 @@ def _finalize_task_failure(
         ),
         TaskInstanceState.FAILED,
     )
-
 
 
 def _handle_trigger_dag_run(

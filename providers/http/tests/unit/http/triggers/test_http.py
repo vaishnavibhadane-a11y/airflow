@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from asyncio import Future
+from contextlib import aclosing, nullcontext
 from http.cookies import SimpleCookie
 from typing import Any
 from unittest import mock
@@ -29,6 +30,8 @@ from requests.structures import CaseInsensitiveDict
 from yarl import URL
 
 from airflow.models import Connection
+from airflow.providers.http.exceptions import HttpErrorException
+from airflow.providers.http.hooks.http import HttpAsyncHook
 from airflow.providers.http.triggers.http import (
     HttpEventTrigger,
     HttpResponseSerializer,
@@ -208,7 +211,57 @@ class TestHttpSensorTrigger:
             "data": TEST_DATA,
             "extra_options": TEST_EXTRA_OPTIONS,
             "poke_interval": 5.0,
+            "response_error_codes_allowlist": ("404",),
         }
+
+    def test_deserialize_without_allowlist(self, sensor_trigger):
+        _, kwargs = sensor_trigger.serialize()
+        del kwargs["response_error_codes_allowlist"]
+
+        restored = HttpSensorTrigger(**kwargs)
+
+        assert restored.response_error_codes_allowlist == ("404",)
+
+    def test_serialize_custom_allowlist(self):
+        _, kwargs = HttpSensorTrigger(response_error_codes_allowlist=["503"]).serialize()
+
+        assert tuple(kwargs["response_error_codes_allowlist"]) == ("503",)
+
+    @pytest.mark.parametrize(
+        ("allowlist", "error", "should_raise", "should_sleep"),
+        [
+            pytest.param(["503"], "503:Service Unavailable", False, True, id="allowlisted-503"),
+            pytest.param(["404", "503"], "503:Service Unavailable", False, True, id="combined-allowlist"),
+            pytest.param(["503"], "403:Forbidden", True, False, id="non-allowlisted-403"),
+            pytest.param([], "404:Not Found", True, False, id="empty-allowlist-404"),
+            pytest.param(None, "404:Not Found", False, True, id="default-allowlist-404"),
+            pytest.param(["503"], "404:Not Found", True, False, id="non-allowlisted-404"),
+            pytest.param(None, None, False, False, id="success-200"),
+        ],
+    )
+    @pytest.mark.asyncio
+    @mock.patch(HTTP_PATH.format("asyncio.sleep"), new_callable=mock.AsyncMock)
+    @mock.patch.object(HttpAsyncHook, "run", autospec=True)
+    async def test_run_with_allowlist(
+        self, mock_run, mock_sleep, client_response, allowlist, error, should_raise, should_sleep
+    ):
+        poke_interval = 17
+        _, kwargs = HttpSensorTrigger(
+            poke_interval=poke_interval, response_error_codes_allowlist=allowlist
+        ).serialize()
+        trigger = HttpSensorTrigger(**kwargs)
+        mock_run.side_effect = [HttpErrorException(error), client_response] if error else [client_response]
+        expected = pytest.raises(HttpErrorException, match=error) if should_raise else nullcontext()
+
+        async with aclosing(trigger.run()) as events:
+            with expected:
+                assert await anext(events) == TriggerEvent(True)
+
+        if should_sleep:
+            mock_sleep.assert_awaited_once_with(poke_interval)
+        else:
+            mock_sleep.assert_not_awaited()
+        assert mock_run.await_count == (2 if should_sleep else 1)
 
 
 class TestHttpEventTrigger:

@@ -19,18 +19,20 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from importlib.metadata import entry_points
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from opentelemetry import context, propagate, trace
+from opentelemetry import baggage, context, trace
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.sdk.trace.sampling import Decision
 from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, TraceFlags, TraceState
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 if TYPE_CHECKING:
     from configparser import ConfigParser
@@ -59,6 +61,8 @@ class OverrideableRandomIdGenerator(RandomIdGenerator):
 
 TASK_SPAN_DETAIL_LEVEL_KEY = "airflow/task_span_detail_level"
 DEFAULT_TASK_SPAN_DETAIL_LEVEL = 1
+# The W3C Baggage limit; also bounds what a task can store in the metadata database.
+MAX_TASK_CARRIER_BYTES = 8192
 
 
 def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> dict[str, str]:
@@ -112,13 +116,26 @@ def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> di
     )
     ctx = trace.set_span_in_context(NonRecordingSpan(span_ctx))
     carrier: dict[str, str] = {}
-    propagate.inject(carrier, context=ctx)
+    inject_carrier_context(carrier, ctx)
     return carrier
+
+
+def _get_propagation_api():
+    # An invalid OTEL_PROPAGATORS setting raises on import, even during worker startup.
+    try:
+        from opentelemetry import propagate
+    except ValueError:
+        return TraceContextTextMapPropagator()
+    return propagate
+
+
+def inject_carrier_context(carrier, ctx: context.Context | None = None) -> None:
+    _get_propagation_api().inject(carrier, context=ctx)
 
 
 def extract_carrier_context(carrier: dict[str, str]) -> context.Context:
     # An empty propagator chain returns its input context (OTEL_PROPAGATORS=none).
-    return propagate.extract(carrier, context=context.Context())
+    return _get_propagation_api().extract(carrier, context=context.Context())
 
 
 def new_task_run_carrier(dag_run_context_carrier):
@@ -128,7 +145,7 @@ def new_task_run_carrier(dag_run_context_carrier):
     span = tracer.start_span("notused", context=parent_context)  # intentionally never closed
     new_ctx = trace.set_span_in_context(span, context=parent_context)
     carrier: dict[str, str] = {}
-    propagate.inject(carrier, context=new_ctx)
+    inject_carrier_context(carrier, new_ctx)
     return carrier
 
 
@@ -143,6 +160,75 @@ def use_carrier_context(carrier: dict[str, str] | None) -> Iterator[None]:
         yield
     finally:
         context.detach(token)
+
+
+def get_valid_carrier_fields(carrier: Any) -> dict[str, str]:
+    """Get the fields of ``carrier`` that, like the headers they stand for, are printable ASCII strings."""
+    if not isinstance(carrier, Mapping):
+        return {}
+    return {
+        key: value
+        for key, value in carrier.items()
+        if all(isinstance(item, str) and item.isascii() and item.isprintable() for item in (key, value))
+    }
+
+
+def merge_task_carriers(carrier: Mapping[Any, Any], others: Iterable[Mapping[Any, Any]]) -> dict[str, str]:
+    """
+    Merge the context of other tasks into ``carrier``, later carriers winning on conflicts.
+
+    ``traceparent`` and Airflow's own tracestate entries are always kept from ``carrier``: they
+    identify the span the carrier belongs to and steer Airflow's tracing, so another task must not
+    be able to replace them. A carrier that would push the result over ``MAX_TASK_CARRIER_BYTES``
+    is ignored.
+    """
+    merged = get_valid_carrier_fields(carrier)
+    identity_fields = {"traceparent"}
+    if merged:
+        own_span = trace.get_current_span(extract_carrier_context(merged))
+        if own_span.get_span_context().is_valid:
+            identity_carrier: dict[str, str] = {}
+            inject_carrier_context(identity_carrier, trace.set_span_in_context(own_span, context.Context()))
+            identity_fields.update(identity_carrier.keys() - {"tracestate", "baggage"})
+    for other in others:
+        candidate = dict(merged)
+        for key, value in get_valid_carrier_fields(other).items():
+            if key in identity_fields:
+                continue
+            if key == "tracestate":
+                candidate[key] = _merge_trace_state(candidate.get(key, ""), value)
+            elif key == "baggage":
+                candidate[key] = _merge_baggage(candidate.get(key, ""), value)
+            else:
+                candidate[key] = value
+        if sum(len(key) + len(value) for key, value in candidate.items()) > MAX_TASK_CARRIER_BYTES:
+            log.warning("Ignoring task trace context larger than %d bytes.", MAX_TASK_CARRIER_BYTES)
+            continue
+        merged = {key: value for key, value in candidate.items() if value}
+    return merged
+
+
+def _merge_trace_state(current: str, other: str) -> str:
+    trace_state = TraceState.from_header([current])
+    for key, value in TraceState.from_header([other]).items():
+        if key.startswith("airflow/"):
+            continue
+        if key in trace_state:
+            trace_state = trace_state.update(key, value)
+        else:
+            trace_state = trace_state.add(key, value)
+    return trace_state.to_header()
+
+
+def _merge_baggage(current: str, other: str) -> str:
+    propagator = W3CBaggagePropagator()
+    ctx = context.Context()
+    for header in (current, other):
+        for key, value in baggage.get_all(propagator.extract({"baggage": header}, ctx)).items():
+            ctx = baggage.set_baggage(key, value, ctx)
+    carrier: dict[str, str] = {}
+    propagator.inject(carrier, ctx)
+    return carrier.get("baggage", "")
 
 
 def build_trace_state_entries(task_span_detail_level) -> list[tuple[str, str]]:
@@ -230,6 +316,9 @@ def _load_exporter_from_env() -> SpanExporter:
 
 
 def configure_otel(conf: ConfigParser):
+    if _adopt_existing_tracer_provider():
+        return
+
     otel_on = conf.getboolean("traces", "otel_on", fallback=False)
     if not otel_on:
         return
@@ -250,3 +339,19 @@ def configure_otel(conf: ConfigParser):
     provider = TracerProvider(id_generator=OverrideableRandomIdGenerator(), resource=resource)
     provider.add_span_processor(BatchSpanProcessor(_load_exporter_from_env()))
     trace.set_tracer_provider(provider)
+
+
+def _adopt_existing_tracer_provider() -> bool:
+    provider = trace.get_tracer_provider()
+
+    if not isinstance(provider, TracerProvider):
+        return False
+
+    if not isinstance(provider.id_generator, OverrideableRandomIdGenerator):
+        provider.id_generator = OverrideableRandomIdGenerator()
+
+        log.warning(
+            OverrideableRandomIdGenerator.__name__,
+        )
+
+    return True
