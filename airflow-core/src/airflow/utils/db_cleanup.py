@@ -484,7 +484,12 @@ def _build_query(
     base_table = aliased(orm_model, name=base_table_alias)
     query = select(text(f"{base_table_alias}.*")).select_from(base_table)
     base_table_recency_col = base_table.c[recency_column.name]
-    conditions = [base_table_recency_col < clean_before_timestamp]
+    conditions = [
+        or_(
+            base_table_recency_col < clean_before_timestamp,
+            base_table_recency_col.is_(None),
+        )
+    ]
 
     if extra_filters:
         conditions.extend(extra_filters)
