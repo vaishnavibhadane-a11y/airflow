@@ -121,6 +121,17 @@ def test_permissions_union_across_groups():
     assert manager.is_authorized_dag(method="DELETE", user=user) is False
 
 
+def test_permissions_union_across_roles_claim():
+    manager = _manager(
+        {"Viewer": {"Dag": ["GET"]}, "Editor": {"Dag": ["POST"]}},
+        group_role_mapping={"r1": "Viewer", "r2": "Editor"},
+    )
+    user = _user(groups=("r1", "r2"))
+    assert manager.is_authorized_dag(method="GET", user=user) is True
+    assert manager.is_authorized_dag(method="POST", user=user) is True
+    assert manager.is_authorized_dag(method="DELETE", user=user) is False
+
+
 def test_roles_claim_wins_over_groups():
     manager = _manager({"Admin": {"Dag": ["GET"]}}, group_role_mapping={"g1": "Admin"})
     user = _user(groups=("g1",), roles=("unmapped-role",))
@@ -156,6 +167,18 @@ def test_serialize_has_no_tokens_and_round_trips():
     assert restored.access_token is None
 
 
+def test_menu_items_returned_when_menu_granted():
+    manager = _manager({"Admin": {"Menu": ["MENU"]}})
+    items = list(MenuItem)[:2]
+    assert manager.filter_authorized_menu_items(items, user=_user()) == items
+
+
+def test_menu_items_empty_when_menu_denied():
+    manager = _manager({"Admin": {"Dag": ["GET"]}})
+    items = list(MenuItem)[:2]
+    assert manager.filter_authorized_menu_items(items, user=_user()) == []
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -165,13 +188,23 @@ def test_serialize_has_no_tokens_and_round_trips():
         (CONF_ROLE_PERMISSION_MAPPING_KEY, json.dumps({"Admin": {"Dagg": ["GET"]}})),
         (CONF_ROLE_PERMISSION_MAPPING_KEY, json.dumps({"Admin": {"Dag": ["FETCH"]}})),
         (CONF_ROLE_PERMISSION_MAPPING_KEY, json.dumps({"Admin": ["GET"]})),
+        (CONF_GROUP_ROLE_MAPPING_KEY, json.dumps({"g1": ["Admin"]})),
+        (CONF_GROUP_ROLE_MAPPING_KEY, json.dumps({"g1": 123})),
+        (CONF_GROUP_ROLE_MAPPING_KEY, json.dumps({"g1": ""})),
+        (CONF_GROUP_ROLE_MAPPING_KEY, json.dumps({"g1": ["team-a"]})),
+        (CONF_TENANT_ID_KEY, ""),
+        (CONF_CLIENT_ID_KEY, ""),
+        (CONF_CLIENT_SECRET_KEY, ""),
     ],
 )
 def test_malformed_config_fails_at_startup(key, value):
     with conf_vars(_config(**{key: value})), pytest.raises(AirflowConfigException):
         AzureAuthManager()
 
+
 _manager
+
+
 def test_is_authorized_team():
     manager = _manager({}, group_team_mapping={"g-team-a": "team-a"})
     user_a = _user(groups=("g1", "g-team-a"))
