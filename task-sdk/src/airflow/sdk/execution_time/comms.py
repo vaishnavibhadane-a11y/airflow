@@ -66,6 +66,7 @@ import msgspec
 import structlog
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
+from airflow.sdk._shared.observability.traces import inject_carrier_context
 from airflow.sdk.api.datamodels._generated import (
     AssetEventDagRunReference,
     AssetEventResponse,
@@ -107,10 +108,6 @@ try:
 except ImportError:
     # Available on Unix and Windows (so "everywhere") but lets be safe
     recv_fds = None  # type: ignore[assignment]
-
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
-_trace_propagator = TraceContextTextMapPropagator()
 
 
 if TYPE_CHECKING:
@@ -194,7 +191,7 @@ class _RequestFrame(_FrameMixin, msgspec.Struct, array_like=True, frozen=True, o
     """
     body: dict[str, Any] | None
     context_carrier: dict[str, str] | None = None
-    """W3C trace context carrier (traceparent + tracestate) of the task runner's active span.
+    """OpenTelemetry context carrier of the task runner.
 
     The supervisor extracts this to restore the task runner's trace context before making outbound HTTP
     calls, so that server-side spans (e.g. POST /xcoms/…) appear as children of the correct task span
@@ -237,7 +234,7 @@ class CommsDecoder(Generic[ReceiveMsgType, SendMsgType]):
 
     def _make_frame(self, msg: SendMsgType) -> _RequestFrame:
         carrier: dict[str, str] = {}
-        _trace_propagator.inject(carrier)
+        inject_carrier_context(carrier)
         return _RequestFrame(id=next(self.id_counter), body=msg.model_dump(), context_carrier=carrier or None)
 
     @property

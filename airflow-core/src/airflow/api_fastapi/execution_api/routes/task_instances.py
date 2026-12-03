@@ -31,7 +31,6 @@ from cadwyn import VersionedAPIRouter
 from fastapi import Body, HTTPException, Query, Response, Security, status
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import JsonValue
 from sqlalchemy import and_, func, or_, tuple_, update
 from sqlalchemy.engine import CursorResult
@@ -41,7 +40,7 @@ from sqlalchemy.sql import select
 from structlog.contextvars import bind_contextvars
 
 from airflow._shared.observability.metrics import stats
-from airflow._shared.observability.traces import merge_task_carriers, override_ids
+from airflow._shared.observability.traces import extract_carrier_context, merge_task_carriers, override_ids
 from airflow._shared.state import TaskScope
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTGenerator
@@ -643,7 +642,7 @@ def _get_upstream_span_links(ti: TI, *, dag_bag: DagBagDep, session: SessionDep)
     if not ti.dag_run or not isinstance(ti.dag_run.context_carrier, dict):
         return []
     try:
-        dr_ctx = TraceContextTextMapPropagator().extract(ti.dag_run.context_carrier)
+        dr_ctx = extract_carrier_context(ti.dag_run.context_carrier)
         if not trace.get_current_span(context=dr_ctx).get_span_context().trace_flags.sampled:
             return []
         # Savepoint: a failed lookup must not abort the transaction updating the task state.
@@ -657,7 +656,7 @@ def _get_upstream_span_links(ti: TI, *, dag_bag: DagBagDep, session: SessionDep)
                 limit=MAX_SPAN_LINKS,
             )
         span_contexts = (
-            trace.get_current_span(TraceContextTextMapPropagator().extract(carrier)).get_span_context()
+            trace.get_current_span(extract_carrier_context(carrier)).get_span_context()
             for carrier in carriers
         )
         return [trace.Link(span_context) for span_context in span_contexts if span_context.is_valid]
@@ -707,7 +706,7 @@ def _emit_task_span(ti, state, *, links: Sequence[trace.Link] = ()):
         return
     if not isinstance(ti.context_carrier, dict):
         return
-    dr_ctx = TraceContextTextMapPropagator().extract(ti.dag_run.context_carrier)
+    dr_ctx = extract_carrier_context(ti.dag_run.context_carrier)
 
     # Skip if the run was head-sampled out, so every span in the run agrees with the
     # carrier's decision. A parent-based sampler would already drop this child span,
@@ -719,7 +718,7 @@ def _emit_task_span(ti, state, *, links: Sequence[trace.Link] = ()):
     if dr_span_context.is_valid and not dr_span_context.trace_flags.sampled:
         return
 
-    ti_ctx = TraceContextTextMapPropagator().extract(ti.context_carrier)
+    ti_ctx = extract_carrier_context(ti.context_carrier)
     ti_span = trace.get_current_span(context=ti_ctx)
     span_context = ti_span.get_span_context()
     start_time_candidates = (x for x in (ti.queued_dttm, ti.start_date, timezone.utcnow()) if x)

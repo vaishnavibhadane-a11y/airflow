@@ -17,11 +17,14 @@
 # under the License.
 from __future__ import annotations
 
-import pytest
-from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
 from configparser import ConfigParser
 from unittest import mock
+
+import pytest
+from opentelemetry import baggage, context, propagate, trace
+from opentelemetry.baggage.propagation import W3CBaggagePropagator
+from opentelemetry.propagators.composite import CompositePropagator
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import (
     ALWAYS_OFF,
     ALWAYS_ON,
@@ -35,18 +38,40 @@ from airflow_shared.observability.traces import (
     DEFAULT_TASK_SPAN_DETAIL_LEVEL,
     MAX_TASK_CARRIER_BYTES,
     TASK_SPAN_DETAIL_LEVEL_KEY,
+    OverrideableRandomIdGenerator,
     build_trace_state_entries,
+    configure_otel,
     get_task_span_detail_level,
     merge_task_carriers,
     new_dagrun_trace_carrier,
-    OverrideableRandomIdGenerator,
-    configure_otel,
+    new_task_run_carrier,
+    use_carrier_context,
 )
 
 
 def _carrier_is_sampled(carrier: dict[str, str]) -> bool:
     ctx = TraceContextTextMapPropagator().extract(carrier)
     return trace.get_current_span(ctx).get_span_context().trace_flags.sampled
+
+
+def test_empty_dag_carrier_excludes_ambient_baggage(monkeypatch):
+    monkeypatch.setattr(propagate, "get_global_textmap", W3CBaggagePropagator)
+    carrier = new_dagrun_trace_carrier()
+    assert carrier == {}
+    token = context.attach(baggage.set_baggage("batch", "other-run"))
+    try:
+        assert new_task_run_carrier(carrier) == {}
+    finally:
+        context.detach(token)
+
+
+@pytest.mark.parametrize("carrier", [{}, {"baggage": "batch=orders"}])
+def test_disabled_propagation_ignores_existing_carrier(monkeypatch, carrier):
+    monkeypatch.setattr(propagate, "get_global_textmap", lambda: CompositePropagator([]))
+    with TracerProvider().get_tracer("test").start_as_current_span("caller") as caller:
+        with use_carrier_context(carrier):
+            assert not trace.get_current_span().get_span_context().is_valid
+        assert trace.get_current_span() is caller
 
 
 class TestBuildTraceStateEntries:
@@ -314,9 +339,7 @@ class TestConfigureOtelWithExistingProvider:
         return conf
 
     @pytest.mark.parametrize("otel_on", [True, False])
-    def test_patches_id_generator_onto_existing_provider(
-        self, get_provider, set_provider, otel_on
-    ):
+    def test_patches_id_generator_onto_existing_provider(self, get_provider, set_provider, otel_on):
         provider = TracerProvider()
         get_provider.return_value = provider
 
@@ -325,9 +348,7 @@ class TestConfigureOtelWithExistingProvider:
         assert isinstance(provider.id_generator, OverrideableRandomIdGenerator)
         set_provider.assert_not_called()
 
-    def test_keeps_airflow_generator_already_in_place(
-        self, get_provider, set_provider
-    ):
+    def test_keeps_airflow_generator_already_in_place(self, get_provider, set_provider):
         generator = OverrideableRandomIdGenerator()
         provider = TracerProvider(id_generator=generator)
         get_provider.return_value = provider
@@ -337,9 +358,7 @@ class TestConfigureOtelWithExistingProvider:
         assert provider.id_generator is generator
         set_provider.assert_not_called()
 
-    def test_otel_off_without_a_provider_does_nothing(
-        self, get_provider, set_provider
-    ):
+    def test_otel_off_without_a_provider_does_nothing(self, get_provider, set_provider):
         get_provider.return_value = trace.ProxyTracerProvider()
 
         configure_otel(self._conf(otel_on=False))

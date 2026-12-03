@@ -45,7 +45,11 @@ from structlog.contextvars import bind_contextvars
 from airflow.dag_processing.bundles.base import BaseDagBundle, BundleVersionLock
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.sdk._shared.observability.metrics import stats
-from airflow.sdk._shared.observability.traces import get_task_span_detail_level, get_valid_carrier_fields
+from airflow.sdk._shared.observability.traces import (
+    extract_carrier_context,
+    get_task_span_detail_level,
+    get_valid_carrier_fields,
+)
 from airflow.sdk._shared.template_rendering import truncate_rendered_value
 from airflow.sdk.api.client import get_hostname, getuser
 from airflow.sdk.api.datamodels._generated import (
@@ -201,18 +205,26 @@ class detail_span:
         return wrapper
 
 
-def _extract_propagated_context(carrier: dict[str, str]) -> otel_context.Context:
-    w3c_context = TraceContextTextMapPropagator().extract(carrier)
+def _extract_propagated_context(
+    carrier: dict[str, str], task_carrier: dict[str, str]
+) -> otel_context.Context:
+    w3c_context = TraceContextTextMapPropagator().extract(task_carrier)
     try:
-        # Importing this raises if OTEL_PROPAGATORS is invalid, which must not fail the task.
-        from opentelemetry import propagate
-
-        ctx = propagate.extract(carrier)
+        ctx = extract_carrier_context(carrier)
+        merged = trace.get_current_span(ctx).get_span_context()
+        if not merged.is_valid:
+            return ctx
+        # Upstream fields may enrich tracestate, but only the task carrier identifies its parent.
+        parent = trace.get_current_span(w3c_context)
+        if not parent.get_span_context().is_valid:
+            parent = trace.get_current_span(extract_carrier_context(task_carrier))
+        own = parent.get_span_context()
+        if (own.trace_id, own.span_id) == (merged.trace_id, merged.span_id):
+            return ctx
+        return trace.set_span_in_context(parent, ctx)
     except Exception:
         log.warning("Failed to extract the trace context of upstream tasks", exc_info=True)
         return w3c_context
-    # Fields of other propagators come from upstream tasks, so only W3C identifies this task's span.
-    return trace.set_span_in_context(trace.get_current_span(w3c_context), ctx)
 
 
 @contextmanager
@@ -229,11 +241,14 @@ def _make_task_span(msg: StartupDetails):
     parent_context: otel_context.Context | None = None
     attached: AbstractContextManager = nullcontext()
     if msg.ti_context.context_carrier:
-        parent_context = _extract_propagated_context(msg.ti_context.context_carrier)
+        parent_context = _extract_propagated_context(
+            msg.ti_context.context_carrier, msg.ti.context_carrier or {}
+        )
         # Starting a span only makes the span current; this makes e.g. Baggage available to the task.
         attached = _attach_context(parent_context)
-    elif msg.ti.context_carrier:
-        parent_context = TraceContextTextMapPropagator().extract(msg.ti.context_carrier)
+    elif msg.ti.context_carrier is not None:
+        parent_context = extract_carrier_context(msg.ti.context_carrier)
+        attached = _attach_context(parent_context)
     ti = msg.ti
     span_name = f"worker.{ti.task_id}"
     if ti.map_index is not None and ti.map_index >= 0:
@@ -1904,6 +1919,7 @@ def _terminal_failure(ti: RuntimeTaskInstance) -> TaskState:
         rendered_map_index=ti.rendered_map_index,
     )
 
+
 def _handle_current_task_failed(
     ti: RuntimeTaskInstance,
     exception: BaseException,
@@ -1933,6 +1949,7 @@ def _handle_current_task_failed(
             log=log,
         )
     return _finalize_task_failure(ti, context=context, log=log)
+
 
 def _finalize_task_failure(
     ti: RuntimeTaskInstance,
@@ -1992,7 +2009,6 @@ def _finalize_task_failure(
         ),
         TaskInstanceState.FAILED,
     )
-
 
 
 def _handle_trigger_dag_run(

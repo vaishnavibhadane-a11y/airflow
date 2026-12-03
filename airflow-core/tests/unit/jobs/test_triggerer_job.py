@@ -40,11 +40,10 @@ import pendulum
 import pytest
 import pytest_asyncio
 from asgiref.sync import async_to_sync, sync_to_async
-from opentelemetry import trace as otel_trace
+from opentelemetry import baggage, propagate, trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import TypeAdapter
 from structlog.typing import FilteringBoundLogger
 
@@ -2840,19 +2839,21 @@ class TestMakeTriggerSpan:
             pass
         assert self.exporter.get_finished_spans()[0].name == "trigger.Some trigger name"
 
-    def test_make_trigger_span_uses_task_context_carrier(self):
+    def test_make_trigger_span_uses_task_context_carrier(self, traceparent_header):
         # Build a valid ti carrier from a separate provider so we have a known parent span.
         setup_provider = TracerProvider()
         setup_tracer = setup_provider.get_tracer("setup")
         parent_span = setup_tracer.start_span("ti_parent")
         parent_ctx = otel_trace.set_span_in_context(parent_span)
         ti_carrier: dict = {}
-        TraceContextTextMapPropagator().inject(ti_carrier, context=parent_ctx)
+        propagate.inject(ti_carrier, context=baggage.set_baggage("batch", "orders", context=parent_ctx))
+        assert traceparent_header in ti_carrier
         expected_parent_span_id = parent_span.get_span_context().span_id
 
         ti = self._make_ti_dto(context_carrier=ti_carrier)
         with _make_trigger_span(ti=ti, trigger_id=1, name="MySensor"):
-            pass
+            assert baggage.get_baggage("batch") == "orders"
+        assert baggage.get_baggage("batch") is None
 
         spans = self.exporter.get_finished_spans()
         assert len(spans) == 1

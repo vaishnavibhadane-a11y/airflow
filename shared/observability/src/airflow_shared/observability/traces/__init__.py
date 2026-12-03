@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
@@ -48,13 +48,13 @@ class OverrideableRandomIdGenerator(RandomIdGenerator):
 
     def generate_span_id(self):
         override = context.get_value(OVERRIDE_SPAN_ID_KEY)
-        if override is not None:
+        if override:
             return override
         return super().generate_span_id()
 
     def generate_trace_id(self):
         override = context.get_value(OVERRIDE_TRACE_ID_KEY)
-        if override is not None:
+        if override:
             return override
         return super().generate_trace_id()
 
@@ -67,12 +67,12 @@ MAX_TASK_CARRIER_BYTES = 8192
 
 def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> dict[str, str]:
     """
-    Generate a fresh W3C traceparent carrier without creating a recordable span.
+    Generate a fresh trace carrier without creating a recordable span.
 
     The SAMPLED flag is set from an honest *root* sampling decision made by the
     configured tracer provider's sampler (driven by ``OTEL_TRACES_SAMPLER`` /
     ``OTEL_TRACES_SAMPLER_ARG``), rather than being hardcoded. This makes the
-    carrier the single head-sampling decision point for a DAG run: every
+    carrier the single head-sampling decision point for a Dag run: every
     downstream span (dag_run, task_run, worker) rides on this flag.
 
     ``attributes`` are forwarded to the sampler as ``should_sample`` attributes so
@@ -116,19 +116,50 @@ def new_dagrun_trace_carrier(task_span_detail_level=None, attributes=None) -> di
     )
     ctx = trace.set_span_in_context(NonRecordingSpan(span_ctx))
     carrier: dict[str, str] = {}
-    TraceContextTextMapPropagator().inject(carrier, context=ctx)
+    inject_carrier_context(carrier, ctx)
     return carrier
+
+
+def _get_propagation_api():
+    # An invalid OTEL_PROPAGATORS setting raises on import, even during worker startup.
+    try:
+        from opentelemetry import propagate
+    except ValueError:
+        return TraceContextTextMapPropagator()
+    return propagate
+
+
+def inject_carrier_context(carrier, ctx: context.Context | None = None) -> None:
+    _get_propagation_api().inject(carrier, context=ctx)
+
+
+def extract_carrier_context(carrier: dict[str, str]) -> context.Context:
+    # An empty propagator chain returns its input context (OTEL_PROPAGATORS=none).
+    return _get_propagation_api().extract(carrier, context=context.Context())
 
 
 def new_task_run_carrier(dag_run_context_carrier):
     parent_context = (
-        TraceContextTextMapPropagator().extract(dag_run_context_carrier) if dag_run_context_carrier else None
+        extract_carrier_context(dag_run_context_carrier) if dag_run_context_carrier is not None else None
     )
     span = tracer.start_span("notused", context=parent_context)  # intentionally never closed
-    new_ctx = trace.set_span_in_context(span)
+    new_ctx = trace.set_span_in_context(span, context=parent_context)
     carrier: dict[str, str] = {}
-    TraceContextTextMapPropagator().inject(carrier, context=new_ctx)
+    inject_carrier_context(carrier, new_ctx)
     return carrier
+
+
+@contextmanager
+def use_carrier_context(carrier: dict[str, str] | None) -> Iterator[None]:
+    """Make the extracted context, including baggage, current for the duration of the work."""
+    if carrier is None:
+        yield
+        return
+    token = context.attach(extract_carrier_context(carrier))
+    try:
+        yield
+    finally:
+        context.detach(token)
 
 
 def get_valid_carrier_fields(carrier: Any) -> dict[str, str]:
@@ -152,10 +183,17 @@ def merge_task_carriers(carrier: Mapping[Any, Any], others: Iterable[Mapping[Any
     is ignored.
     """
     merged = get_valid_carrier_fields(carrier)
+    identity_fields = {"traceparent"}
+    if merged:
+        own_span = trace.get_current_span(extract_carrier_context(merged))
+        if own_span.get_span_context().is_valid:
+            identity_carrier: dict[str, str] = {}
+            inject_carrier_context(identity_carrier, trace.set_span_in_context(own_span, context.Context()))
+            identity_fields.update(identity_carrier.keys() - {"tracestate", "baggage"})
     for other in others:
         candidate = dict(merged)
         for key, value in get_valid_carrier_fields(other).items():
-            if key == "traceparent":
+            if key in identity_fields:
                 continue
             if key == "tracestate":
                 candidate[key] = _merge_trace_state(candidate.get(key, ""), value)
@@ -280,7 +318,7 @@ def _load_exporter_from_env() -> SpanExporter:
 def configure_otel(conf: ConfigParser):
     if _adopt_existing_tracer_provider():
         return
-    
+
     otel_on = conf.getboolean("traces", "otel_on", fallback=False)
     if not otel_on:
         return

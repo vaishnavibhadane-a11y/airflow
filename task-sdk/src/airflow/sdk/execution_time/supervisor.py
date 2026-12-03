@@ -46,9 +46,11 @@ import httpx
 import msgspec
 import psutil
 import structlog
+from opentelemetry import context as otel_context, trace
 from pydantic import BaseModel, TypeAdapter
 
 from airflow.sdk._shared.logging.structlog import reconfigure_logger
+from airflow.sdk._shared.observability.traces import extract_carrier_context
 from airflow.sdk.api.client import Client, ServerResponseError
 from airflow.sdk.api.datamodels._generated import (
     AssetResponse,
@@ -160,10 +162,6 @@ try:
 except ImportError:
     send_fds = None  # type: ignore[assignment]
 
-from opentelemetry import context as otel_context, trace
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
-_trace_propagator = TraceContextTextMapPropagator()
 
 if TYPE_CHECKING:
     from structlog.typing import FilteringBoundLogger, WrappedLogger
@@ -938,7 +936,7 @@ class WatchedSubprocess:
             token = None
             try:
                 if request.context_carrier:
-                    ctx = _trace_propagator.extract(request.context_carrier)
+                    ctx = extract_carrier_context(request.context_carrier)
                     token = otel_context.attach(ctx)
                 self._handle_request(msg, log, request.id)
             except ServerResponseError as e:
@@ -1231,7 +1229,7 @@ class WatchedSubprocess:
                     pid=self.pid,
                 )
                 return self._exit_code
-            
+
             self._exit_code = exit_code
 
             if expect_signal is not None and self._exit_code == -expect_signal:
@@ -2172,7 +2170,7 @@ class InProcessTestSupervisor(ActivitySubprocess):
         if hasattr(req, "__wrapped__"):
             return req.__wrapped__(self, *args, **kwargs)
         return req(*args, **kwargs)
-    
+
     def _check_subprocess_exit(
         self, raise_on_timeout: bool = False, expect_signal: None | int = None
     ) -> int | None:

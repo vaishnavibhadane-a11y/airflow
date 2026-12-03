@@ -32,7 +32,6 @@ import httpx
 import msgspec
 import structlog
 from opentelemetry import trace
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import BaseModel, JsonValue
 from tenacity import (
     Retrying,
@@ -44,6 +43,7 @@ from tenacity import (
 from uuid6 import uuid7
 
 from airflow.sdk import __version__
+from airflow.sdk._shared.observability.traces import inject_carrier_context
 from airflow.sdk.api.datamodels._generated import (
     API_VERSION,
     AssetEventsResponse,
@@ -177,7 +177,6 @@ def getuser() -> str:
 
 log = structlog.get_logger(logger_name=__name__)
 
-_trace_propagator = TraceContextTextMapPropagator()
 _log_retry_warning = before_log(log, logging.WARNING)
 
 __all__ = [
@@ -230,7 +229,7 @@ def add_correlation_id(request: httpx.Request):
 
 
 def inject_trace_context(request: httpx.Request) -> None:
-    _trace_propagator.inject(request.headers)
+    inject_carrier_context(request.headers)
 
 
 def _log_and_trace_retry(retry_state) -> None:
