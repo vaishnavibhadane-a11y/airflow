@@ -20,6 +20,8 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from airflow.api_fastapi.auth.managers.base_auth_manager import BaseAuthManager, ResourceMethod
+from airflow.api_fastapi.auth.managers.models.resource_details import TeamDetails
+from airflow.api_fastapi.common.types import MenuItem
 from airflow.providers.common.compat.sdk import (
     AirflowConfigException,
     AirflowOptionalProviderFeatureException,
@@ -39,7 +41,17 @@ from airflow.providers.microsoft.azure.auth_manager.user import AzureAuthManager
 from airflow.providers.microsoft.azure.version_compat import AIRFLOW_V_3_0_PLUS
 
 if TYPE_CHECKING:
-    from airflow.api_fastapi.common.types import MenuItem
+    from airflow.api_fastapi.auth.managers.models.resource_details import (
+        AccessView,
+        AssetAliasDetails,
+        AssetDetails,
+        ConfigurationDetails,
+        ConnectionDetails,
+        DagAccessEntity,
+        DagDetails,
+        PoolDetails,
+        VariableDetails,
+    )
 
 _VALID_METHODS = {"GET", "POST", "PUT", "DELETE", "MENU"}
 
@@ -85,7 +97,7 @@ def _validate_role_permission_mapping(mapping: dict) -> None:
                 )
 
 
-class AzureAuthManager(BaseAuthManager):
+class AzureAuthManager(BaseAuthManager[AzureAuthManagerUser]):
     """Auth manager that authorizes Airflow users from Microsoft Entra ID roles and groups."""
 
     def __init__(self):
@@ -94,7 +106,6 @@ class AzureAuthManager(BaseAuthManager):
             raise AirflowOptionalProviderFeatureException(
                 "Azure auth manager is only compatible with Airflow versions >= 3.0.0"
             )
-
         self.tenant_id = _get_required_setting(CONF_TENANT_ID_KEY)
         self.client_id = _get_required_setting(CONF_CLIENT_ID_KEY)
         self.client_secret = _get_required_setting(CONF_CLIENT_SECRET_KEY)
@@ -125,6 +136,20 @@ class AzureAuthManager(BaseAuthManager):
         # To be implemented in Part B (A2-1127, authentication lifecycle)
         raise NotImplementedError("Login is implemented in AzureAuthManager Part B")
 
+    @staticmethod
+    def _get_team_name(details: Any) -> str | None:
+        return getattr(details, "team_name", None) if details else None
+
+    def _check_team_access(self, details: Any, user: AzureAuthManagerUser) -> bool:
+        team_name = self._get_team_name(details)
+        if team_name and conf.getboolean("core", "multi_team", fallback=False):
+            return self.is_authorized_team(
+                method="GET",
+                user=user,
+                details=TeamDetails(name=team_name),
+            )
+        return True
+
     def _is_authorized(
         self,
         *,
@@ -143,13 +168,23 @@ class AzureAuthManager(BaseAuthManager):
         return False
 
     def is_authorized_configuration(
-        self, *, method: ResourceMethod, user: AzureAuthManagerUser, details: Any = None
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: ConfigurationDetails | None = None,
     ) -> bool:
         return self._is_authorized(method=method, resource_type=AzureResource.CONFIGURATION, user=user)
 
     def is_authorized_connection(
-        self, *, method: ResourceMethod, user: AzureAuthManagerUser, details: Any = None
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: ConnectionDetails | None = None,
     ) -> bool:
+        if not self._check_team_access(details, user):
+            return False
         return self._is_authorized(method=method, resource_type=AzureResource.CONNECTION, user=user)
 
     def is_authorized_dag(
@@ -157,44 +192,100 @@ class AzureAuthManager(BaseAuthManager):
         *,
         method: ResourceMethod,
         user: AzureAuthManagerUser,
-        access_entity: Any = None,
-        details: Any = None,
+        access_entity: DagAccessEntity | None = None,
+        details: DagDetails | None = None,
     ) -> bool:
+        if not self._check_team_access(details, user):
+            return False
         return self._is_authorized(method=method, resource_type=AzureResource.DAG, user=user)
 
     def is_authorized_asset(
-        self, *, method: ResourceMethod, user: AzureAuthManagerUser, details: Any = None
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: AssetDetails | None = None,
     ) -> bool:
         return self._is_authorized(method=method, resource_type=AzureResource.ASSET, user=user)
 
     def is_authorized_asset_alias(
-        self, *, method: ResourceMethod, user: AzureAuthManagerUser, details: Any = None
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: AssetAliasDetails | None = None,
     ) -> bool:
         return self._is_authorized(method=method, resource_type=AzureResource.ASSET_ALIAS, user=user)
 
     def is_authorized_pool(
-        self, *, method: ResourceMethod, user: AzureAuthManagerUser, details: Any = None
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: PoolDetails | None = None,
     ) -> bool:
+        if not self._check_team_access(details, user):
+            return False
         return self._is_authorized(method=method, resource_type=AzureResource.POOL, user=user)
 
-    def is_authorized_variable(
-        self, *, method: ResourceMethod, user: AzureAuthManagerUser, details: Any = None
+    def is_authorized_team(
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: TeamDetails | None = None,
     ) -> bool:
+        if not details or not details.name:
+            return False
+        return any(self.group_team_mapping.get(group) == details.name for group in user.get_groups())
+
+    def is_authorized_variable(
+        self,
+        *,
+        method: ResourceMethod,
+        user: AzureAuthManagerUser,
+        details: VariableDetails | None = None,
+    ) -> bool:
+        if not self._check_team_access(details, user):
+            return False
         return self._is_authorized(method=method, resource_type=AzureResource.VARIABLE, user=user)
 
     def is_authorized_view(
-        self, *, access_view: Any, user: AzureAuthManagerUser, team_name: str | None = None
+        self,
+        *,
+        access_view: AccessView,
+        user: AzureAuthManagerUser,
+        team_name: str | None = None,
     ) -> bool:
         return self._is_authorized(method="GET", resource_type=AzureResource.VIEW, user=user)
 
     def is_authorized_custom_view(
-        self, *, method: ResourceMethod, resource_name: str, user: AzureAuthManagerUser
+        self,
+        *,
+        method: ResourceMethod | str,
+        resource_name: str,
+        user: AzureAuthManagerUser,
     ) -> bool:
         return self._is_authorized(method=method, resource_type=AzureResource.CUSTOM, user=user)
+
+    def _is_menu_item_authorized(self, menu_item: MenuItem, *, user: AzureAuthManagerUser) -> bool:
+        if self._is_authorized(method="MENU", resource_type=AzureResource.MENU, user=user):
+            return True
+
+        menu_checks = {
+            MenuItem.ASSETS: lambda: self.is_authorized_asset(method="GET", user=user),
+            MenuItem.CONFIG: lambda: self.is_authorized_configuration(method="GET", user=user),
+            MenuItem.CONNECTIONS: lambda: self.is_authorized_connection(method="GET", user=user),
+            MenuItem.DAGS: lambda: self.is_authorized_dag(method="GET", user=user),
+            MenuItem.POOLS: lambda: self.is_authorized_pool(method="GET", user=user),
+            MenuItem.VARIABLES: lambda: self.is_authorized_variable(method="GET", user=user),
+        }
+        check = menu_checks.get(menu_item)
+        if check is not None:
+            return check()
+        return self.is_authorized_view(access_view=menu_item, user=user)  # type: ignore[arg-type]
 
     def filter_authorized_menu_items(
         self, menu_items: list[MenuItem], *, user: AzureAuthManagerUser
     ) -> list[MenuItem]:
-        if self._is_authorized(method="MENU", resource_type=AzureResource.MENU, user=user):
-            return list(menu_items)
-        return []
+        return [item for item in menu_items if self._is_menu_item_authorized(item, user=user)]
