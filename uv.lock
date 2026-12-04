@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -947,8 +947,12 @@ name = "apache-airflow"
 version = "3.3.2"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "apache-airflow-core" },
     { name = "apache-airflow-task-sdk" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "requests-toolbelt" },
 ]
 
 [package.optional-dependencies]
@@ -1510,6 +1514,7 @@ leveldb = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.14.3" },
     { name = "amqp", marker = "extra == 'rabbitmq'", specifier = ">=5.2.0" },
     { name = "apache-airflow", extras = ["aiobotocore", "amazon-aws-auth", "apache-atlas", "apache-webhdfs", "async", "cloudpickle", "github-enterprise", "google-auth", "graphviz", "gunicorn", "kerberos", "ldap", "memray", "otel", "pandas", "polars", "rabbitmq", "s3fs", "sentry", "statsd", "uv"], marker = "extra == 'all'", editable = "." },
     { name = "apache-airflow-core", editable = "airflow-core" },
@@ -1738,7 +1743,10 @@ requires-dist = [
     { name = "authlib", marker = "extra == 'github-enterprise'", specifier = ">=1.0.0" },
     { name = "authlib", marker = "extra == 'google-auth'", specifier = ">=1.0.0" },
     { name = "cloudpickle", marker = "extra == 'cloudpickle'", specifier = ">=2.2.1" },
+    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pytest-asyncio", specifier = ">=1.4.0" },
     { name = "python-ldap", marker = "extra == 'ldap'", specifier = ">=3.4.4" },
+    { name = "requests-toolbelt", specifier = ">=1.0.0" },
     { name = "sentry-sdk", marker = "extra == 'sentry'", specifier = ">=2.30.0" },
     { name = "uv", marker = "extra == 'uv'", specifier = ">=0.12.10" },
 ]
