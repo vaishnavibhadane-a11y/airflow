@@ -1986,6 +1986,96 @@ class TestXComOperations:
         assert response == self.key
 
 
+
+class TestTaskInstancesOperations:
+    """Test suite for Task Instance operations."""
+
+    dag_id: str = "test_dag"
+    dag_run_id: str = "manual__2025-01-24T00:00:00+00:00"
+    task_id: str = "test_task"
+    try_number: int = 1
+    map_index: int = 0
+
+    log_response = {
+        "content": ["Log line 1", "Log line 2"],
+        "continuation_token": None,
+    }
+
+    def test_logs(self):
+        """Test fetching task instance logs without map_index."""
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == (
+                f"/api/v2/dags/{self.dag_id}/dagRuns/{self.dag_run_id}/"
+                f"taskInstances/{self.task_id}/logs/{self.try_number}"
+            )
+            assert request.url.params.get("full_content") == "true"
+            assert "map_index" not in request.url.params
+
+            return httpx.Response(200, json=self.log_response)
+
+        client = make_api_client(transport=httpx.MockTransport(handle_request))
+
+        response = client.task_instances.logs(
+            dag_id=self.dag_id,
+            dag_run_id=self.dag_run_id,
+            task_id=self.task_id,
+            try_number=self.try_number,
+        )
+
+        assert response.content == self.log_response["content"]
+        assert response.continuation_token is None
+
+    def test_logs_with_map_index(self):
+        """Test fetching logs for a mapped task instance."""
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == (
+                f"/api/v2/dags/{self.dag_id}/dagRuns/{self.dag_run_id}/"
+                f"taskInstances/{self.task_id}/logs/{self.try_number}"
+            )
+            assert request.url.params.get("full_content") == "true"
+            assert request.url.params.get("map_index") == str(self.map_index)
+
+            return httpx.Response(200, json=self.log_response)
+
+        client = make_api_client(transport=httpx.MockTransport(handle_request))
+
+        response = client.task_instances.logs(
+            dag_id=self.dag_id,
+            dag_run_id=self.dag_run_id,
+            task_id=self.task_id,
+            try_number=self.try_number,
+            map_index=self.map_index,
+        )
+
+        assert response.content == self.log_response["content"]
+        assert response.continuation_token is None
+
+    def test_logs_with_negative_map_index(self):
+        """Test that a negative map_index is not sent as a query parameter."""
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.url.params.get("full_content") == "true"
+            assert "map_index" not in request.url.params
+
+            return httpx.Response(200, json=self.log_response)
+
+        client = make_api_client(transport=httpx.MockTransport(handle_request))
+
+        response = client.task_instances.logs(
+            dag_id=self.dag_id,
+            dag_run_id=self.dag_run_id,
+            task_id=self.task_id,
+            try_number=self.try_number,
+            map_index=-1,
+        )
+
+        assert response.content == self.log_response["content"]
+
+
 class TestPluginsOperations:
     plugin_response = PluginResponse(
         name="test-plugin",
