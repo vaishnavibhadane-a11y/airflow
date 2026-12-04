@@ -4356,7 +4356,7 @@ class TestEmailNotifications:
             pytest.param(None, None, "airflow@airflow", id="neither"),
             pytest.param("cfg@example.com", None, "cfg@example.com", id="config-only"),
             pytest.param("cfg@example.com", "conn@example.com", "conn@example.com", id="both-conn-wins"),
-        ]
+        ],
     )
     def test_error_email_sender_precedence(
         self, config_from, conn_from, expected, create_runtime_ti, mock_supervisor_comms

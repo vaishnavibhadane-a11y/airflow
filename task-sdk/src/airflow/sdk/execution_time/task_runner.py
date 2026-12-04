@@ -1867,6 +1867,7 @@ def _terminal_failure(ti: RuntimeTaskInstance) -> TaskState:
         rendered_map_index=ti.rendered_map_index,
     )
 
+
 def _handle_current_task_failed(
     ti: RuntimeTaskInstance,
     exception: BaseException,
@@ -1896,6 +1897,7 @@ def _handle_current_task_failed(
             log=log,
         )
     return _finalize_task_failure(ti, context=context, log=log)
+
 
 def _finalize_task_failure(
     ti: RuntimeTaskInstance,
@@ -1955,7 +1957,6 @@ def _finalize_task_failure(
         ),
         TaskInstanceState.FAILED,
     )
-
 
 
 def _handle_trigger_dag_run(
@@ -2093,7 +2094,9 @@ def _run_task_state_change_callbacks(
         except Exception:
             log.exception("Failed to run task callback", kind=kind, index=i, callback=callback)
 
+
 _DEFAULT_ERROR_EMAIL_SENDER = "airflow@airflow"
+
 
 def _resolve_error_email_sender(log: Logger) -> str:
     """
