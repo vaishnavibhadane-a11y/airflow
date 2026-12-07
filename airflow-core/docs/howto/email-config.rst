@@ -82,6 +82,20 @@ For example a ``html_content_template`` file could look like this:
   Host: {{ti.hostname}}<br>
   Mark success: <a href="{{ti.mark_success_url}}">Link</a><br>
 
+Sender address for task failure and retry emails
+------------------------------------------------
+
+For the emails sent by ``email_on_failure`` and ``email_on_retry`` with the default SMTP backend, the sender
+is the most specific value that is set:
+
+1. the ``from_email`` extra of the SMTP connection named by ``[email] email_conn_id``
+   (``smtp_default`` by default)
+2. ``[email] from_email``
+3. ``airflow@airflow``
+
+If both the connection's ``from_email`` and ``[email] from_email`` are set, the connection value is used.
+A custom ``email_backend`` always uses ``[email] from_email``.
+
 .. note::
     For more information on setting the configuration, see :doc:`set-config`
 

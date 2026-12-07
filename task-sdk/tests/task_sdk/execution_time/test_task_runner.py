@@ -4448,6 +4448,46 @@ class TestEmailNotifications:
         assert kwargs["conn_id"] == "my_smtp"
         assert kwargs["from_email"] == self.FROM
 
+    def test_custom_email_backend_keeps_config_sender(self, create_runtime_ti, mock_supervisor_comms):
+        """A custom ``email_backend`` uses ``[email] from_email``, not the SMTP connection's ``from_email``."""
+        backend = mock.create_autospec(_recording_email_backend)
+
+        class FailingOperator(BaseOperator):
+            def execute(self, context):
+                raise AirflowFailException("Task failed on purpose")
+
+        task = FailingOperator(
+            task_id="legacy_backend_sender_task",
+            email=["test@example.com"],
+            email_on_failure=True,
+        )
+
+        runtime_ti = create_runtime_ti(task=task)
+        context = runtime_ti.get_template_context()
+        log = mock.MagicMock()
+        conn = mock.MagicMock(extra_dejson={"from_email": "conn@example.com"})
+
+        with conf_vars(
+            {
+                ("email", "email_backend"): f"{__name__}._recording_email_backend",
+                ("email", "email_conn_id"): "my_smtp",
+                ("email", "from_email"): self.FROM,
+            }
+        ):
+            with (
+                mock.patch(f"{__name__}._recording_email_backend", backend),
+                mock.patch("airflow.sdk.definitions.connection.Connection.get", return_value=conn),
+                mock.patch(
+                    "airflow.providers.smtp.notifications.smtp.SmtpNotifier", autospec=True
+                ) as mock_smtp_notifier,
+            ):
+                state, _, error = run(runtime_ti, context, log)
+                finalize(runtime_ti, state, context, log, error)
+
+        mock_smtp_notifier.assert_not_called()
+        backend.assert_called_once()
+        assert backend.call_args.kwargs["from_email"] == self.FROM
+
     def test_unresolvable_email_backend_is_logged(self, create_runtime_ti, mock_supervisor_comms):
         """An unimportable custom backend is logged, and does not silently fall back to SMTP."""
 
@@ -4477,6 +4517,57 @@ class TestEmailNotifications:
 
         mock_smtp_notifier.assert_not_called()
         log.exception.assert_called()
+
+    @pytest.mark.parametrize(
+        ("config_from", "conn_from", "expected"),
+        [
+            pytest.param(None, "conn@example.com", "conn@example.com", id="conn-only"),
+            pytest.param(None, None, "airflow@airflow", id="neither"),
+            pytest.param("cfg@example.com", None, "cfg@example.com", id="config-only"),
+            pytest.param("cfg@example.com", "conn@example.com", "conn@example.com", id="both-conn-wins"),
+        ],
+    )
+    def test_error_email_sender_precedence(
+        self, config_from, conn_from, expected, create_runtime_ti, mock_supervisor_comms
+    ):
+        from airflow.providers.standard.operators.empty import EmptyOperator
+        from airflow.sdk.execution_time.task_runner import _send_error_email_notification
+
+        task = EmptyOperator(task_id="t", email=["ops@example.com"], email_on_failure=True)
+        ti = create_runtime_ti(task=task)
+        conn = mock.MagicMock(extra_dejson={"from_email": conn_from} if conn_from else {})
+
+        with (
+            conf_vars({("email", "from_email"): config_from}),
+            mock.patch("airflow.sdk.definitions.connection.Connection.get", return_value=conn),
+            mock.patch("airflow.providers.smtp.notifications.smtp.SmtpNotifier") as mock_smtp_notifier,
+        ):
+            _send_error_email_notification(task, ti, ti.get_template_context(), "boom", mock.MagicMock())
+
+        mock_smtp_notifier.assert_called_once()
+        assert mock_smtp_notifier.call_args.kwargs["from_email"] == expected
+
+    def test_error_email_sender_falls_back_when_connection_missing(
+        self, create_runtime_ti, mock_supervisor_comms
+    ):
+        from airflow.providers.standard.operators.empty import EmptyOperator
+        from airflow.sdk.execution_time.task_runner import _send_error_email_notification
+
+        task = EmptyOperator(task_id="t", email=["ops@example.com"], email_on_failure=True)
+        ti = create_runtime_ti(task=task)
+
+        with (
+            conf_vars({("email", "from_email"): "cfg@example.com"}),
+            mock.patch(
+                "airflow.sdk.definitions.connection.Connection.get",
+                side_effect=Exception("connection not found"),
+            ),
+            mock.patch("airflow.providers.smtp.notifications.smtp.SmtpNotifier") as mock_smtp_notifier,
+        ):
+            _send_error_email_notification(task, ti, ti.get_template_context(), "boom", mock.MagicMock())
+
+        mock_smtp_notifier.assert_called_once()
+        assert mock_smtp_notifier.call_args.kwargs["from_email"] == "cfg@example.com"
 
     @pytest.mark.enable_redact
     def test_rendered_templates_mask_secrets(self, create_runtime_ti, mock_supervisor_comms):
