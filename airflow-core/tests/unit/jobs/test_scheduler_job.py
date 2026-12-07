@@ -36,7 +36,7 @@ import pendulum
 import psutil
 import pytest
 import time_machine
-from sqlalchemy import Delete, delete, func, inspect, select, update
+from sqlalchemy import Delete, delete, event as sa_event, func, inspect, select, update
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload
@@ -191,6 +191,28 @@ EXAMPLE_STANDARD_DAGS_FOLDER = (
     / "standard"
     / "example_dags"
 )
+
+
+@contextmanager
+def assert_no_asset_event_materialization(session: Session) -> Generator[None, None, None]:
+    """Check that the scheduler doesn't select full AssetEvent entities."""
+    queries = []
+
+    def track_orm_execute(state):
+        if state.is_select and any(
+            column.get("expr") is AssetEvent for column in state.statement.column_descriptions
+        ):
+            queries.append(state.statement)
+
+    sa_event.listen(session, "do_orm_execute", track_orm_execute)
+    try:
+        yield
+    finally:
+        sa_event.remove(session, "do_orm_execute", track_orm_execute)
+
+    assert not queries
+
+
 DEFAULT_DATE = timezone.datetime(2016, 1, 1)
 DEFAULT_LOGICAL_DATE = timezone.coerce_datetime(DEFAULT_DATE)
 TRY_NUMBER = 1
@@ -6142,7 +6164,7 @@ class TestSchedulerJob:
         scheduler_job = Job()
         self.job_runner = SchedulerJobRunner(job=scheduler_job, executors=[self.null_exec])
 
-        with create_session() as session:
+        with create_session() as session, assert_no_asset_event_materialization(session):
             self.job_runner._create_dagruns_for_dags(session, session)
 
         def dict_from_obj(obj):
@@ -6179,6 +6201,79 @@ class TestSchedulerJob:
         )
 
         assert created_run.creating_job_id == scheduler_job.id
+
+    @pytest.mark.need_serialized_dag
+    def test_asset_association_excludes_event_added_during_run_creation(self, dag_maker, session):
+        first_asset = Asset(name="association-first")
+        next_asset = Asset(name="association-next")
+        with dag_maker(
+            dag_id="asset-association-bound",
+            schedule=(first_asset | next_asset),
+            catchup=False,
+            session=session,
+        ):
+            EmptyOperator(task_id="task")
+        dag_id = dag_maker.dag.dag_id
+        dag_model = session.get(DagModel, dag_id)
+        asset_ids = dict(
+            session.execute(
+                select(AssetModel.name, AssetModel.id).where(
+                    AssetModel.name.in_([first_asset.name, next_asset.name])
+                )
+            ).all()
+        )
+        floor = session.scalar(
+            select(func.min(DagScheduleAssetReference.created_at)).where(
+                DagScheduleAssetReference.dag_id == dag_id
+            )
+        )
+        trigger_time = floor + timedelta(seconds=2)
+        first_event = AssetEvent(asset_id=asset_ids[first_asset.name], timestamp=trigger_time)
+        session.add_all(
+            [
+                first_event,
+                AssetDagRunQueue(
+                    asset_id=first_event.asset_id, target_dag_id=dag_id, created_at=trigger_time
+                ),
+            ]
+        )
+        session.flush()
+        first_event_id = first_event.id
+        runner = SchedulerJobRunner(job=Job(), executors=[self.null_exec])
+        create_dagrun = SerializedDAG.create_dagrun
+        created_runs = []
+
+        def create_run_and_queue_event(dag, **kwargs):
+            run = create_dagrun(dag, **kwargs)
+            assert run.consumed_asset_events == []
+            created_runs.append(run)
+            session.add_all(
+                [
+                    AssetEvent(asset_id=asset_ids[next_asset.name], timestamp=trigger_time),
+                    AssetDagRunQueue(
+                        asset_id=asset_ids[next_asset.name],
+                        target_dag_id=dag_id,
+                        created_at=trigger_time + timedelta(seconds=1),
+                    ),
+                ]
+            )
+            session.flush()
+            return run
+
+        with (
+            mock.patch.object(
+                SerializedDAG, "create_dagrun", autospec=True, side_effect=create_run_and_queue_event
+            ),
+            assert_no_asset_event_materialization(session),
+        ):
+            runner._create_dag_runs_asset_triggered(dag_models=[dag_model], session=session)
+
+        (run,) = created_runs
+        assert [event.id for event in run.consumed_asset_events] == [first_event_id]
+        queued = session.scalars(
+            select(AssetDagRunQueue).where(AssetDagRunQueue.target_dag_id == dag_id)
+        ).one()
+        assert queued.asset_id == asset_ids[next_asset.name]
 
     @pytest.mark.need_serialized_dag
     @pytest.mark.parametrize(
@@ -11495,7 +11590,23 @@ def test_partitioned_dag_run_with_customized_mapper(
             dag_maker=dag_maker,
             expected_partition_key="key-1",
         )
-        partition_dags = runner._create_dagruns_for_partitioned_asset_dags(session=session)
+        log = session.scalars(
+            select(PartitionedAssetKeyLog).where(PartitionedAssetKeyLog.asset_partition_dag_run_id == apdr.id)
+        ).one()
+        session.add(
+            PartitionedAssetKeyLog(
+                asset_id=log.asset_id,
+                asset_event_id=log.asset_event_id,
+                asset_partition_dag_run_id=apdr.id,
+                source_partition_key=log.source_partition_key,
+                target_dag_id=log.target_dag_id,
+                target_partition_key=log.target_partition_key,
+            )
+        )
+        session.flush()
+        event_id = log.asset_event_id
+        with assert_no_asset_event_materialization(session):
+            partition_dags = runner._create_dagruns_for_partitioned_asset_dags(session=session)
     session.refresh(apdr)
     # Since asset event for Asset(name="asset-2") with key "key-1" has not yet been created,
     # no Dag run will be created
@@ -11505,6 +11616,7 @@ def test_partitioned_dag_run_with_customized_mapper(
 
     dag_run = session.scalar(select(DagRun).where(DagRun.id == apdr.created_dag_run_id))
     assert dag_run is not None
+    assert [event.id for event in dag_run.consumed_asset_events] == [event_id]
     asset_event = dag_run.consumed_asset_events[0]
     assert asset_event.source_task_id == "hi"
     assert asset_event.source_dag_id == "asset-event-producer"
