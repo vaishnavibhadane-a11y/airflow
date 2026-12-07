@@ -45,3 +45,35 @@ Example of using the GCSDagBundle:
         }
       }
     ]'
+
+Archive staging
+---------------
+
+For bundles with many small files, you can publish a complete ``.tar.gz`` archive and configure
+``archive_key`` alongside a fallback ``prefix``. Airflow checks the archive ETag on refresh and only downloads
+and extracts it when that value changes. The extracted archive replaces the local bundle atomically.
+
+If archive staging fails, Airflow logs the failure and synchronises individual files from
+``prefix``. An empty prefix retains its existing meaning: the bucket root. Publish both
+sources from the same deployment and keep the archive outside the fallback prefix.
+
+Atomic archive publication uses Linux directory exchange. If the operating system or
+filesystem does not support it, Airflow falls back to prefix synchronisation. Prefix
+synchronisation retains its existing per-file update behavior. Atomic publication does
+not pin a running task to a bundle version across multiple file reads.
+
+.. code-block:: bash
+
+    export AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST='[
+      {
+        "name": "my-gcs-dags",
+        "classpath": "airflow.providers.google.cloud.bundles.gcs.GCSDagBundle",
+        "kwargs": {
+          "gcp_conn_id": "google_cloud_default",
+          "bucket_name": "my-airflow-bucket",
+          "archive_key": "bundles/dags.tar.gz",
+          "prefix": "dags/",
+          "refresh_interval": 60
+        }
+      }
+    ]'

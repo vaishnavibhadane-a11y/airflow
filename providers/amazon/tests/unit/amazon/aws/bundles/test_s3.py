@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import os
+import tarfile
+from io import BytesIO
+from unittest import mock
 from unittest.mock import MagicMock, call
 
 import boto3
@@ -112,6 +115,84 @@ class TestS3DagBundle:
         )
         url: str = bundle.view_url_template()
         assert url.startswith("https://my-airflow-dags-bucket.s3.amazonaws.com/project1/dags")
+
+    def test_archive_key_and_prefix_can_be_configured_together(self):
+        bundle = S3DagBundle(name="test", bucket_name="bucket", prefix="dags/", archive_key="bundle.tar.gz")
+        assert bundle.prefix == "dags/"
+        assert bundle.archive_key == "bundle.tar.gz"
+
+    @staticmethod
+    def _build_archive(contents: str) -> bytes:
+        archive_file = BytesIO()
+        with tarfile.open(fileobj=archive_file, mode="w:gz") as archive:
+            dag_file = tarfile.TarInfo("example_dag.py")
+            dag_data = contents.encode()
+            dag_file.size = len(dag_data)
+            archive.addfile(dag_file, BytesIO(dag_data))
+        return archive_file.getvalue()
+
+    def test_archive_staging_skips_unchanged_etag_and_restages_changed_archive(self, s3_bucket, s3_client):
+        archive_key = "bundles/dags.tar.gz"
+        s3_client.put_object(Bucket=s3_bucket.name, Key=archive_key, Body=self._build_archive("first"))
+        bundle = S3DagBundle(
+            name="test",
+            aws_conn_id=AWS_CONN_ID_WITH_REGION,
+            bucket_name=S3_BUCKET_NAME,
+            archive_key=archive_key,
+        )
+
+        bundle.initialize()
+        assert (bundle.path / "example_dag.py").read_text() == "first"
+
+        with mock.patch.object(
+            bundle.s3_hook.get_conn(), "download_file", wraps=bundle.s3_hook.get_conn().download_file
+        ) as download_file:
+            bundle.refresh()
+            download_file.assert_not_called()
+
+            s3_client.put_object(Bucket=s3_bucket.name, Key=archive_key, Body=self._build_archive("second"))
+            bundle.refresh()
+
+        assert download_file.call_count == 1
+        assert (bundle.path / "example_dag.py").read_text() == "second"
+
+    def test_corrupt_archive_falls_back_to_prefix(self, s3_bucket, s3_client):
+        archive_key = "bundles/dags.tar.gz"
+        s3_client.put_object(Bucket=s3_bucket.name, Key=archive_key, Body=self._build_archive("valid"))
+        bundle = S3DagBundle(
+            name="test",
+            aws_conn_id=AWS_CONN_ID_WITH_REGION,
+            bucket_name=S3_BUCKET_NAME,
+            archive_key=archive_key,
+            prefix="dags/",
+        )
+        bundle.initialize()
+        s3_client.put_object(Bucket=s3_bucket.name, Key=archive_key, Body=b"not a gzip archive")
+
+        s3_client.put_object(Bucket=s3_bucket.name, Key="dags/example_dag.py", Body=b"fallback")
+        bundle.refresh()
+
+        assert (bundle.path / "example_dag.py").read_text() == "fallback"
+        assert not (bundle.path / ".airflow_archive_version").exists()
+
+        s3_client.put_object(Bucket=s3_bucket.name, Key=archive_key, Body=self._build_archive("recovered"))
+        bundle.refresh()
+        assert (bundle.path / "example_dag.py").read_text() == "recovered"
+        assert (bundle.path / ".airflow_archive_version").exists()
+
+    @pytest.mark.parametrize("prefix", ["", "dags/"])
+    def test_missing_archive_initializes_from_prefix(self, s3_bucket, s3_client, prefix):
+        s3_client.put_object(Bucket=s3_bucket.name, Key=f"{prefix}example_dag.py", Body=b"fallback")
+        bundle = S3DagBundle(
+            name="missing",
+            bucket_name=S3_BUCKET_NAME,
+            aws_conn_id=AWS_CONN_ID_WITH_REGION,
+            prefix=prefix,
+            archive_key="missing.tar.gz",
+        )
+        bundle.initialize()
+        assert bundle.is_initialized
+        assert (bundle.path / "example_dag.py").read_text() == "fallback"
 
     def test_supports_versioning(self):
         bundle = S3DagBundle(

@@ -18,14 +18,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import structlog
 from google.api_core.exceptions import NotFound
 
 from airflow.dag_processing.bundles.base import BaseDagBundle
+from airflow.providers.common.compat.dag_bundles import stage_bundle_from_archive
 from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.google.common.hooks.base_google import GoogleBaseHook
+
+if TYPE_CHECKING:
+    from google.cloud.storage import Blob
 
 
 class GCSDagBundle(BaseDagBundle):
@@ -36,8 +41,9 @@ class GCSDagBundle(BaseDagBundle):
 
     :param gcp_conn_id: Airflow connection ID for GCS.  Defaults to GoogleBaseHook.default_conn_name.
     :param bucket_name: The name of the GCS bucket containing the Dag files.
-    :param prefix:  Optional subdirectory within the GCS bucket where the Dags are stored.
-                    If None, Dags are assumed to be at the root of the bucket (Optional).
+    :param prefix: Optional subdirectory within the GCS bucket where the Dags are stored.
+    :param archive_key: Optional key of a ``.tar.gz`` archive containing the Dags. If staging fails,
+        synchronise individual files from ``prefix`` instead.
     """
 
     supports_versioning = False
@@ -48,12 +54,14 @@ class GCSDagBundle(BaseDagBundle):
         gcp_conn_id: str = GoogleBaseHook.default_conn_name,
         bucket_name: str,
         prefix: str = "",
+        archive_key: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.gcp_conn_id = gcp_conn_id
         self.bucket_name = bucket_name
         self.prefix = prefix
+        self.archive_key = archive_key
         # Local path where GCS Dags are downloaded
         self.gcs_dags_dir: Path = self.base_dir
 
@@ -63,6 +71,7 @@ class GCSDagBundle(BaseDagBundle):
             version=self.version,
             bucket_name=self.bucket_name,
             prefix=self.prefix,
+            archive_key=self.archive_key,
             gcp_conn_id=self.gcp_conn_id,
         )
         self._gcs_hook: GCSHook | None = None
@@ -81,7 +90,7 @@ class GCSDagBundle(BaseDagBundle):
             except NotFound:
                 raise ValueError(f"GCS bucket '{self.bucket_name}' does not exist.")
 
-            if self.prefix:
+            if self.prefix and not self.archive_key:
                 # don't check when prefix is ""
                 if not self.gcs_hook.list(bucket_name=self.bucket_name, prefix=self.prefix):
                     raise ValueError(f"GCS prefix 'gs://{self.bucket_name}/{self.prefix}' does not exist.")
@@ -106,6 +115,7 @@ class GCSDagBundle(BaseDagBundle):
             f"name={self.name!r}, "
             f"bucket_name={self.bucket_name!r}, "
             f"prefix={self.prefix!r}, "
+            f"archive_key={self.archive_key!r}, "
             f"version={self.version!r}"
             f")>"
         )
@@ -125,6 +135,13 @@ class GCSDagBundle(BaseDagBundle):
             raise ValueError("Refreshing a specific version is not supported")
 
         with self.lock():
+            if self.archive_key:
+                try:
+                    self._refresh_from_archive()
+                    return
+                except Exception:
+                    self._log.warning("Archive staging failed; falling back to prefix sync", exc_info=True)
+                    (self.path / ".airflow_archive_version").unlink(missing_ok=True)
             self._log.debug(
                 "Downloading Dags from gs://%s/%s to %s", self.bucket_name, self.prefix, self.gcs_dags_dir
             )
@@ -134,6 +151,32 @@ class GCSDagBundle(BaseDagBundle):
                 local_dir=self.gcs_dags_dir,
                 delete_stale=True,
             )
+
+    def _get_archive(self) -> Blob | None:
+        if self.archive_key is None:
+            raise ValueError("archive_key must be configured before retrieving an archive.")
+        return self.gcs_hook.get_conn().bucket(self.bucket_name).get_blob(self.archive_key)
+
+    def _refresh_from_archive(self) -> None:
+        if (archive := self._get_archive()) is None:
+            raise ValueError(f"GCS archive 'gs://{self.bucket_name}/{self.archive_key}' does not exist.")
+        if archive.etag is None:
+            raise ValueError(f"GCS archive 'gs://{self.bucket_name}/{self.archive_key}' has no ETag.")
+        self._log.debug(
+            "Staging Dags from archive gs://%s/%s to %s",
+            self.bucket_name,
+            self.archive_key,
+            self.gcs_dags_dir,
+        )
+        stage_bundle_from_archive(
+            archive_version=archive.etag,
+            destination=self.gcs_dags_dir,
+            download_archive=lambda destination: self.gcs_hook.download(
+                bucket_name=self.bucket_name,
+                object_name=self.archive_key,
+                filename=str(destination),
+            ),
+        )
 
     def view_url(self, version: str | None = None) -> str | None:
         """
@@ -155,7 +198,9 @@ class GCSDagBundle(BaseDagBundle):
             return self._view_url_template
         # https://console.cloud.google.com/storage/browser/<bucket-name>/<prefix>
         url = f"https://console.cloud.google.com/storage/browser/{self.bucket_name}"
-        if self.prefix:
+        if self.archive_key:
+            url += f"/{self.archive_key}"
+        elif self.prefix:
             url += f"/{self.prefix}"
 
         return url
