@@ -68,6 +68,7 @@ from airflow.sdk.definitions.asset import (
     AssetUniqueKey,
     AssetUriRef,
 )
+from airflow.sdk.definitions.connection import Connection
 from airflow.sdk.definitions.mappedoperator import MappedOperator
 from airflow.sdk.definitions.param import process_params
 from airflow.sdk.exceptions import (
@@ -2098,26 +2099,21 @@ def _run_task_state_change_callbacks(
 _DEFAULT_ERROR_EMAIL_SENDER = "airflow@airflow"
 
 
-def _resolve_error_email_sender(log: Logger) -> str:
+def _resolve_error_email_sender(configured_sender: str, log: Logger) -> str:
     """
-    Resolve the sender for automatic task failure/retry emails.
+    Resolve the sender for automatic task failure/retry emails sent via ``SmtpNotifier``.
 
-    Most specific settings wins:
-        1. ``from_email`` extra on the SMTP connection (``[email] email_conn_id``, default ``smtp_default``)
-        2. ``[email] from_email``
-        3. ``airflow@airflow``
+    The ``from_email`` extra on the SMTP connection (``[email] email_conn_id``, default
+    ``smtp_default``) takes precedence over ``configured_sender``, which is ``[email] from_email``
+    or ``airflow@airflow`` when that is unset or empty.
     """
-    configured = conf.get("email", "from_email", fallback=None) or _DEFAULT_ERROR_EMAIL_SENDER
     conn_id = conf.get("email", "email_conn_id", fallback="smtp_default")
-
     try:
-        from airflow.sdk.definitions.connection import Connection
-
         conn = Connection.get(conn_id)
     except Exception:
         log.debug("Could not load SMTP connection %r to read from_email", conn_id, exc_info=True)
-        return configured
-    return conn.extra_dejson.get("from_email") or configured
+        return configured_sender
+    return conn.extra_dejson.get("from_email") or configured_sender
 
 
 def _send_error_email_notification(
@@ -2201,11 +2197,12 @@ def _send_error_email_notification(
     if not to_emails:
         return
 
+    configured_sender = conf.get("email", "from_email", fallback=None) or _DEFAULT_ERROR_EMAIL_SENDER
     if notifier_class is _LegacyEmailBackendNotifier:
         # Custom email_backend: no SMTP connection to read from, keep config-based sender
-        from_email = conf.get("email", "from_email", fallback=_DEFAULT_ERROR_EMAIL_SENDER)
+        from_email = configured_sender
     else:
-        from_email = _resolve_error_email_sender(log)
+        from_email = _resolve_error_email_sender(configured_sender, log)
 
     try:
         notifier = notifier_class(
