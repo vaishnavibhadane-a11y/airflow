@@ -158,6 +158,12 @@
     "triggerAgainWithConfig": "Trigger again with this config",
     "unpause": "Unpause {{dagDisplayName}} on trigger"
   },
+   "recentConfigs": {
+    "label": "Recent configurations",
+    "placeholder": "Select a recent configuration",
+    "error": "Failed to load recent configurations",
+    "parseError": "Unable to parse the selected configuration"
+  },
   "trimText": {
     "details": "Details",
     "empty": "Empty",

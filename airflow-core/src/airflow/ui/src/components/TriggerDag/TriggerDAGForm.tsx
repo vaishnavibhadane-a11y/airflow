@@ -22,6 +22,7 @@ import { useEffect, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { FiPlay } from "react-icons/fi";
+
 import { useDagServiceGetDagDetails } from "openapi/queries";
 import { useDagParams } from "src/queries/useDagParams";
 import { useParamStore } from "src/queries/useParamStore";
@@ -33,6 +34,7 @@ import { DateTimeInput } from "../DateTimeInput";
 import { ErrorAlert, type ExpandedApiError } from "../ErrorAlert";
 import { Checkbox } from "../ui/Checkbox";
 import { RadioCardItem, RadioCardRoot } from "../ui/RadioCard";
+import { RecentConfigSelect } from "./RecentConfigSelect";
 import TriggerDAGAdvancedOptions from "./TriggerDAGAdvancedOptions";
 import { dataIntervalModeOptions, type DagRunTriggerParams } from "./types";
 
@@ -75,9 +77,20 @@ const TriggerDAGForm = ({
   const [unpause, setUnpause] = useState(true);
   const [hasAppliedPrefill, setHasAppliedPrefill] = useState(false);
   const { mutate: togglePause } = useTogglePause({ dagId });
-  const { data: dagDetails } = useDagServiceGetDagDetails({ dagId },undefined,{ enabled: open && isPartitioned },);
+  const { data: dagDetails } = useDagServiceGetDagDetails({ dagId }, undefined, {
+    enabled: open && isPartitioned,
+  });
 
-  const { control, handleSubmit, reset, resetField, getFieldState,formState: { dirtyFields },watch } = useForm<DagRunTriggerParams>({
+  const {
+    control,
+    formState: { dirtyFields },
+    getFieldState,
+    handleSubmit,
+    reset,
+    resetField,
+    setValue,
+    watch,
+  } = useForm<DagRunTriggerParams>({
     defaultValues: {
       conf,
       dagRunId: "",
@@ -98,16 +111,20 @@ const TriggerDAGForm = ({
     if (prefillConfig && open) {
       const confString = prefillConfig.conf ? JSON.stringify(prefillConfig.conf, undefined, 2) : "";
 
-      reset({
-        conf: confString,
-        dagRunId: "",
-        dataIntervalEnd: "",
-        dataIntervalMode: "auto",
-        dataIntervalStart: "",
-        logicalDate: isPartitioned ? "" : dayjs().format(DEFAULT_DATETIME_FORMAT),
-        note: "",
-        partitionKey:dagDetails?.dag_id === dagId? (dagDetails.suggested_partition_key ?? undefined): undefined,
-      },{ keepDirtyValues: true },);
+      reset(
+        {
+          conf: confString,
+          dagRunId: "",
+          dataIntervalEnd: "",
+          dataIntervalMode: "auto",
+          dataIntervalStart: "",
+          logicalDate: isPartitioned ? "" : dayjs().format(DEFAULT_DATETIME_FORMAT),
+          note: "",
+          partitionKey:
+            dagDetails?.dag_id === dagId ? (dagDetails.suggested_partition_key ?? undefined) : undefined,
+        },
+        { keepDirtyValues: true },
+      );
       // Also update the param store to keep it in sync. Seed the initial params (for stable
       // section ordering) only once they are available, but always push the conf so a run's
       // configuration propagates even for Dags with no declared params or before params load.
@@ -138,10 +155,7 @@ const TriggerDAGForm = ({
   // Automatically reset form when conf is fetched (only if no prefillConfig)
   useEffect(() => {
     if (conf && open && (!prefillConfig || hasAppliedPrefill)) {
-      reset(
-        (prevValues) => ({ ...prevValues, conf }),
-        { keepDirtyValues: true },
-      );
+      reset((prevValues) => ({ ...prevValues, conf }), { keepDirtyValues: true });
     }
   }, [conf, hasAppliedPrefill, prefillConfig, open, reset]);
 
@@ -151,13 +165,17 @@ const TriggerDAGForm = ({
       resetField("partitionKey", {
         defaultValue: undefined,
       });
+
       return;
     }
     if (!isPartitioned || dagDetails?.dag_id !== dagId) {
-      return;}
+      return;
+    }
     if (getFieldState("partitionKey").isDirty) {
-      return;}
+      return;
+    }
     const suggestedKey = dagDetails.suggested_partition_key;
+
     if (suggestedKey !== undefined) {
       resetField("partitionKey", {
         defaultValue: suggestedKey ?? undefined,
@@ -188,6 +206,18 @@ const TriggerDAGForm = ({
       togglePause({ dagId, requestBody: { is_paused: false } });
     }
     onSubmitTrigger?.(data);
+  };
+
+  const handleSelectRecentConfig = (formattedConfig: string) => {
+    try {
+      setValue("conf", formattedConfig, {
+        shouldDirty: true,
+      });
+
+      setConf(formattedConfig);
+    } catch (error_) {
+      console.error("Failed to apply recent DAG configuration:", error_);
+    }
   };
 
   return (
@@ -274,6 +304,9 @@ const TriggerDAGForm = ({
             <Spacer />
           </>
         ) : undefined}
+        {prefillConfig ? undefined : (
+          <RecentConfigSelect dagId={dagId} onSelectConfig={handleSelectRecentConfig} open={open} />
+        )}
         <ConfigForm
           control={control}
           errors={errors}

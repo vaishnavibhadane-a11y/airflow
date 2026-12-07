@@ -16,6 +16,7 @@
 # under the License.
 from __future__ import annotations
 
+import logging
 from json import loads
 from typing import Any
 
@@ -27,11 +28,14 @@ from airflow.api_fastapi.core_api.datamodels.ui.config import ConfigResponse
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
 from airflow.api_fastapi.core_api.security import requires_authenticated
 from airflow.configuration import conf
+from airflow.exceptions import AirflowConfigException
 from airflow.settings import DASHBOARD_UIALERTS
 from airflow.utils.log.log_reader import TaskLogReader
 
+log = logging.getLogger(__name__)
 config_router = AirflowRouter(tags=["Config"])
 
+DEFAULT_RECENT_CONFIG_RUNS_LIMIT = 25
 
 API_CONFIG_KEYS = [
     "enable_swagger_ui",
@@ -41,6 +45,31 @@ API_CONFIG_KEYS = [
     "auto_refresh_interval",
     "require_confirmation_dag_change",
 ]
+
+
+def get_recent_config_runs_limit() -> int:
+    """Safely parse [api] recent_config_runs_limit with a positive integer fallback."""
+    try:
+        limit = conf.getint(
+            "api",
+            "recent_config_runs_limit",
+            fallback=DEFAULT_RECENT_CONFIG_RUNS_LIMIT,
+        )
+        if limit <= 0:
+            log.warning(
+                "Invalid api.recent_config_runs_limit (%s); falling back to %s",
+                limit,
+                DEFAULT_RECENT_CONFIG_RUNS_LIMIT,
+            )
+            return DEFAULT_RECENT_CONFIG_RUNS_LIMIT
+        return limit
+    except (AirflowConfigException, ValueError, TypeError) as exc:
+        log.warning(
+            "Failed to parse api.recent_config_runs_limit: %s. Using default %s.",
+            exc,
+            DEFAULT_RECENT_CONFIG_RUNS_LIMIT,
+        )
+        return DEFAULT_RECENT_CONFIG_RUNS_LIMIT
 
 
 @config_router.get(
@@ -69,6 +98,7 @@ def get_configs() -> ConfigResponse:
             if conf.has_option("core", "rerun_with_latest_version")
             else None
         ),
+        "recent_config_runs_limit": get_recent_config_runs_limit(),
     }
 
     config.update({key: value for key, value in additional_config.items()})

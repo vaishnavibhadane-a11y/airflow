@@ -20,6 +20,11 @@ import json
 
 import pytest
 
+from airflow.api_fastapi.core_api.routes.ui.config import (
+    DEFAULT_RECENT_CONFIG_RUNS_LIMIT,
+    get_recent_config_runs_limit,
+)
+
 from tests_common.test_utils.asserts import assert_queries_count
 from tests_common.test_utils.config import conf_vars
 
@@ -70,6 +75,7 @@ expected_config_response = {
     "theme": THEME,
     "multi_team": False,
     "rerun_with_latest_version": None,
+    "recent_config_runs_limit": 25,
 }
 
 
@@ -83,6 +89,7 @@ def _theme_conf_vars(theme: dict) -> dict:
         ("api", "auto_refresh_interval"): "3",
         ("api", "require_confirmation_dag_change"): "false",
         ("api", "theme"): json.dumps(theme),
+        ("api", "recent_config_runs_limit"): "25",
     }
 
 
@@ -161,6 +168,13 @@ class TestGetConfig:
         assert response.status_code == 200
         assert response.json() == expected_config_response
 
+    def test_get_config_recent_config_runs_limit(self, mock_config_data, test_client):
+        with conf_vars({("api", "recent_config_runs_limit"): "40"}):
+            response = test_client.get("/config")
+
+        assert response.status_code == 200
+        assert response.json()["recent_config_runs_limit"] == 40
+
     def test_get_config_should_response_401(self, unauthenticated_test_client):
         response = unauthenticated_test_client.get("/config")
         assert response.status_code == 401
@@ -195,3 +209,22 @@ class TestGetConfig:
         assert theme["globalCss"] == {"button": {"text-transform": "uppercase"}}
         assert "icon" not in theme
         assert "icon_dark_mode" not in theme
+
+
+def test_get_recent_config_runs_limit_default():
+    assert get_recent_config_runs_limit() == DEFAULT_RECENT_CONFIG_RUNS_LIMIT
+
+
+def test_get_recent_config_runs_limit_from_env(monkeypatch):
+    monkeypatch.setenv("AIRFLOW__API__RECENT_CONFIG_RUNS_LIMIT", "40")
+    assert get_recent_config_runs_limit() == 40
+
+
+def test_get_recent_config_runs_limit_invalid_fallback(monkeypatch):
+    monkeypatch.setenv("AIRFLOW__API__RECENT_CONFIG_RUNS_LIMIT", "not-an-int")
+    assert get_recent_config_runs_limit() == DEFAULT_RECENT_CONFIG_RUNS_LIMIT
+
+
+def test_get_recent_config_runs_limit_non_positive_fallback(monkeypatch):
+    monkeypatch.setenv("AIRFLOW__API__RECENT_CONFIG_RUNS_LIMIT", "0")
+    assert get_recent_config_runs_limit() == DEFAULT_RECENT_CONFIG_RUNS_LIMIT
