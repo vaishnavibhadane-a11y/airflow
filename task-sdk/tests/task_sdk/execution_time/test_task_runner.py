@@ -4319,6 +4319,46 @@ class TestEmailNotifications:
         assert kwargs["conn_id"] == "my_smtp"
         assert kwargs["from_email"] == self.FROM
 
+    def test_custom_email_backend_keeps_config_sender(self, create_runtime_ti, mock_supervisor_comms):
+        """A custom ``email_backend`` uses ``[email] from_email``, not the SMTP connection's ``from_email``."""
+        backend = mock.create_autospec(_recording_email_backend)
+
+        class FailingOperator(BaseOperator):
+            def execute(self, context):
+                raise AirflowFailException("Task failed on purpose")
+
+        task = FailingOperator(
+            task_id="legacy_backend_sender_task",
+            email=["test@example.com"],
+            email_on_failure=True,
+        )
+
+        runtime_ti = create_runtime_ti(task=task)
+        context = runtime_ti.get_template_context()
+        log = mock.MagicMock()
+        conn = mock.MagicMock(extra_dejson={"from_email": "conn@example.com"})
+
+        with conf_vars(
+            {
+                ("email", "email_backend"): f"{__name__}._recording_email_backend",
+                ("email", "email_conn_id"): "my_smtp",
+                ("email", "from_email"): self.FROM,
+            }
+        ):
+            with (
+                mock.patch(f"{__name__}._recording_email_backend", backend),
+                mock.patch("airflow.sdk.definitions.connection.Connection.get", return_value=conn),
+                mock.patch(
+                    "airflow.providers.smtp.notifications.smtp.SmtpNotifier", autospec=True
+                ) as mock_smtp_notifier,
+            ):
+                state, _, error = run(runtime_ti, context, log)
+                finalize(runtime_ti, state, context, log, error)
+
+        mock_smtp_notifier.assert_not_called()
+        backend.assert_called_once()
+        assert backend.call_args.kwargs["from_email"] == self.FROM
+
     def test_unresolvable_email_backend_is_logged(self, create_runtime_ti, mock_supervisor_comms):
         """An unimportable custom backend is logged, and does not silently fall back to SMTP."""
 
